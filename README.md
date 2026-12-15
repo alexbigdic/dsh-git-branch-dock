@@ -25,6 +25,14 @@ lists local branches so you can switch without leaving the chat.
   under `dsh-git-branch-dock:repos` (capped at 8). The chip then names the
   repository it shows, and `↩` returns to the Session directory. Nothing is
   written outside this page's localStorage.
+- **Nested repositories** — the workspace directory is sniffed two levels deep
+  (hidden directories, `node_modules` and symlinks are skipped, and a repository
+  is never descended into), and every git repository found gets its own chip
+  next to the Session repository: branch or detached `HEAD · sha`, ahead/behind,
+  tracked/untracked counts and an unfinished-operation badge. Clicking a sibling
+  chip focuses that repository (the primary chip then shows it) and opens its
+  switcher. The depth and the number of repositories are capped by `scanDepth`
+  and `scanRepos`.
 - **Keyboard & narrow screens** — the filter input is a combobox: `↑`/`↓` move
   the highlighted row (wrapping around local then remote rows), `Home`/`End`
   jump to the ends, `Enter` picks the highlighted row or the first row, and
@@ -41,13 +49,14 @@ lists local branches so you can switch without leaving the chat.
 
 ## Host routes
 
-All three verbs are `POST` with a JSON body, served under the `/git-branch`
+Every verb is `POST` with a JSON body, served under the `/git-branch`
 prefix of the Web carrier and gated to loopback requests with the Session cookie
 fence.
 
 | Route | Body | Answer |
 | --- | --- | --- |
 | `/git-branch/state` | `{ path }` | `{ repo, root, name, sha, detached, ahead, behind, dirty, modified, untracked, operation, previous, upstream, branches[], truncated, hasRemote, remotes[], remotesTruncated }` or `{ repo: false }` |
+| `/git-branch/scan` | `{ path }` | `{ repos: [{ root, name, branch, detached, sha, upstream, ahead, behind, modified, untracked, operation }], truncated }` |
 | `/git-branch/switch` | `{ path, branch, create?, startPoint? }` | the fresh snapshot, or a classified error |
 | `/git-branch/fetch` | `{ path }` | the fresh snapshot after `git fetch --prune`, or a classified error |
 | `/git-branch/rename` | `{ path, branch, newName }` | the fresh snapshot after `git branch -m`, or a classified error |
@@ -100,10 +109,13 @@ The host plugin exports a Schemastery `Config`; client-only layout fields are
 | `staleMs` | `5000` | Minimum interval between focus-triggered state refreshes |
 | `maxBranches` | `500` | Local branch list cap (newest first); over the cap is `truncated: true` |
 | `maxRemotes` | `500` | Remote-tracking branch cap; over the cap is `remotesTruncated: true` |
+| `scanDepth` | `2` | Directory levels below the workspace searched for nested repositories (0–4) |
+| `scanRepos` | `12` | Maximum nested repositories listed as sibling chips (over the cap adds a `…` note) |
 | `protectedBranches` | `["main", "master"]` | Names or globs (`release/*`, `rel-?`) that can never be force-deleted (`409 branch-protected`); the popover marks matching rows with 🔒 |
 
-The snapshot carries `limits: { maxBranches, maxRemotes, protectedBranches }` so
-truncation notes show the real cap and the popover can badge protected rows.
+The snapshot carries `limits: { maxBranches, maxRemotes, scanDepth, scanRepos,
+protectedBranches }` so truncation notes show the real cap and the popover can
+badge protected rows.
 
 ## Limits
 
@@ -113,6 +125,9 @@ truncation notes show the real cap and the popover can badge protected rows.
   the checked-out branch and `protectedBranches`; never push, reset or stash.
 - Local and remote-tracking branch lists are capped at `maxBranches` /
   `maxRemotes` entries (default 500), newest commit first.
+- Nested repository scans are capped at `scanDepth` levels (default 2) and
+  `scanRepos` repositories (default 12); the scan only reads directories and
+  runs one `git status` per repository found.
 - Git runs with `LC_ALL=C` so failure classification is locale-independent, with a
   15 s timeout per invocation (60 s for fetch) and one in-flight write per
   repository. The child environment drops `GIT_DIR`, `GIT_WORK_TREE`,

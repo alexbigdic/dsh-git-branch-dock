@@ -6,6 +6,9 @@
  * - `/git-branch/state`  reads the repository snapshot (current branch, ahead/
  *   behind, tracked/untracked change counts, unfinished operation, previous
  *   branch, local branches and remote-tracking branches with commit times);
+ * - `/git-branch/scan`   lists the git repositories nested up to two levels
+ *   below a workspace directory, each with a compact status summary, so the
+ *   dock can show several repositories side by side;
  * - `/git-branch/switch` checks out one existing local branch or creates one
  *   (optionally from a local or remote-tracking start point) and answers with
  *   the fresh snapshot;
@@ -24,8 +27,8 @@
 
 import { execFile } from 'node:child_process'
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import { realpath } from 'node:fs/promises'
-import { join, resolve as resolvePath, sep } from 'node:path'
+import { readdir, realpath } from 'node:fs/promises'
+import { basename, join, resolve as resolvePath, sep } from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
 
 /** Plugin identity used by the cordis loader and logs. */
@@ -43,6 +46,11 @@ const GIT_MAX_BUFFER = 4 * 1024 * 1024
 const MAX_BODY_BYTES = 64 * 1024
 const MAX_BRANCHES = 500
 const MAX_REMOTES = 500
+const MAX_SCAN_DEPTH = 2
+const MAX_SCAN_REPOS = 12
+
+/** Directory names never descended into while looking for nested repositories. */
+const SCAN_SKIP_DIRS = new Set(['node_modules'])
 
 /**
  * Plugin configuration. `activeClass` and `staleMs` are volatile, so the host
@@ -69,6 +77,16 @@ export const Config = Schema.object({
     .max(5000)
     .default(MAX_REMOTES)
     .description('Maximum number of remote-tracking branches listed'),
+  scanDepth: Schema.number()
+    .min(0)
+    .max(4)
+    .default(MAX_SCAN_DEPTH)
+    .description('Directory levels below the workspace searched for nested git repositories'),
+  scanRepos: Schema.number()
+    .min(1)
+    .max(64)
+    .default(MAX_SCAN_REPOS)
+    .description('Maximum nested repositories listed beside the Session repository'),
   protectedBranches: Schema.array(Schema.string())
     .default(['main', 'master'])
     .description('Branch names that may never be force-deleted'),
@@ -332,7 +350,7 @@ export function readOperation(root) {
 /**
  * Read one repository snapshot.
  * @param {string} cwd - any directory inside (or a workspace containing) the repository.
- * @param {{ maxBranches?: number, maxRemotes?: number }} [limits] - list caps from config.
+ * @param {{ maxBranches?: number, maxRemotes?: number, scanDepth?: number, scanRepos?: number }} [limits] - list caps from config.
  * @returns {Promise<object>} `{ repo: false }` or the full snapshot.
  */
 export async function readRepoState(cwd, limits = {}) {
@@ -398,12 +416,102 @@ export async function readRepoState(cwd, limits = {}) {
     limits: {
       maxBranches,
       maxRemotes,
+      scanDepth: Number.isInteger(limits.scanDepth) && limits.scanDepth >= 0 ? limits.scanDepth : MAX_SCAN_DEPTH,
+      scanRepos: Number.isInteger(limits.scanRepos) && limits.scanRepos > 0 ? limits.scanRepos : MAX_SCAN_REPOS,
       protectedBranches: Array.isArray(limits.protectedBranches) ? limits.protectedBranches : [],
     },
     hasRemote: remoteList.length > 0,
     remotes: remoteGrouped.groups,
     remotesTruncated: remoteGrouped.truncated,
   }
+}
+
+/**
+ * Compact status of one repository root: the facts the dock chip shows, without
+ * the branch and remote lists the popover fetches on demand.
+ * @param {string} root - repository root.
+ * @returns {Promise<object | null>} summary, or null when git refuses the directory.
+ */
+async function readRepoSummary(root) {
+  const status = await runGit(root, [
+    'status',
+    '--porcelain=v2',
+    '--branch',
+    '--untracked-files=normal',
+    '--ignore-submodules=dirty',
+  ])
+  if (status.code !== 0) return null
+  const facts = parsePorcelainV2(status.out)
+  return {
+    root,
+    name: basename(root),
+    branch: facts.head,
+    detached: facts.head === null,
+    sha: facts.oid === null ? '' : facts.oid.slice(0, 7),
+    upstream: facts.upstream,
+    ahead: facts.ahead,
+    behind: facts.behind,
+    modified: facts.modified,
+    untracked: facts.untracked,
+    operation: readOperation(root),
+  }
+}
+
+/**
+ * Find the git repositories nested below one workspace directory, at most
+ * `scanDepth` levels deep, and summarize each. A directory that is itself a
+ * repository root is recorded and never descended into, so a repository's own
+ * subdirectories cannot be reported as separate repositories. Hidden
+ * directories and `node_modules` are skipped, and symlinks are not followed.
+ * @param {string} cwd - workspace directory to scan.
+ * @param {{ scanDepth?: number, scanRepos?: number }} [limits] - scan caps from config.
+ * @returns {Promise<{ repos: object[], truncated: boolean }>} summaries in path order.
+ */
+export async function scanRepositories(cwd, limits = {}) {
+  const maxDepth = Number.isInteger(limits.scanDepth) && limits.scanDepth >= 0
+    ? Math.min(limits.scanDepth, 4)
+    : MAX_SCAN_DEPTH
+  const maxRepos = Number.isInteger(limits.scanRepos) && limits.scanRepos > 0
+    ? limits.scanRepos
+    : MAX_SCAN_REPOS
+  const roots = []
+  let truncated = false
+
+  const walk = async (dir, depth) => {
+    if (roots.length >= maxRepos) {
+      truncated = true
+      return
+    }
+    if (resolveGitDir(dir) !== null) {
+      roots.push(dir)
+      return
+    }
+    if (depth >= maxDepth) return
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
+    for (const entry of entries) {
+      if (roots.length >= maxRepos) {
+        truncated = true
+        return
+      }
+      if (!entry.isDirectory()) continue
+      if (entry.name.startsWith('.') || SCAN_SKIP_DIRS.has(entry.name)) continue
+      await walk(join(dir, entry.name), depth + 1)
+    }
+  }
+
+  await walk(cwd, 0)
+  const repos = []
+  for (const root of roots) {
+    const summary = await readRepoSummary(root)
+    if (summary !== null) repos.push(summary)
+  }
+  return { repos, truncated }
 }
 
 /**
@@ -822,6 +930,11 @@ export function createRequestHandler(ctx, limits = {}) {
         return
       }
 
+      if (route === '/scan') {
+        sendJson(response, 200, { ok: true, value: await scanRepositories(cwd, limits) })
+        return
+      }
+
       if (route === '/switch') {
         const branch = body.branch
         const create = body.create === true
@@ -1042,8 +1155,12 @@ export function apply(ctx, config) {
   if (config !== undefined && config !== null) {
     const maxBranches = Number(config.maxBranches)
     const maxRemotes = Number(config.maxRemotes)
+    const scanDepth = Number(config.scanDepth)
+    const scanRepos = Number(config.scanRepos)
     if (Number.isInteger(maxBranches) && maxBranches > 0) limits.maxBranches = maxBranches
     if (Number.isInteger(maxRemotes) && maxRemotes > 0) limits.maxRemotes = maxRemotes
+    if (Number.isInteger(scanDepth) && scanDepth >= 0) limits.scanDepth = scanDepth
+    if (Number.isInteger(scanRepos) && scanRepos > 0) limits.scanRepos = scanRepos
     if (Array.isArray(config.protectedBranches)) {
       limits.protectedBranches = config.protectedBranches.filter((name) => typeof name === 'string' && name.length > 0)
     }

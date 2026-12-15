@@ -44,7 +44,7 @@ const shimRequire = (id) => {
 
 const plugin = definition.factory(shimRequire)
 const {
-  selectDirectory, describeSnapshot, relativeTime, filterBranches, repoLabel, operationLabel,
+  selectDirectory, describeSnapshot, describeSummary, scanChips, relativeTime, filterBranches, repoLabel, operationLabel,
   remoteEntries, visibleRemoteGroups, localNameForRemote,
   selectableRows, moveActiveIndex, truncationText, readConfigField,
   matchBranchPattern, isProtectedBranch, parseRecentRepos, addRecentRepo, removeRecentRepo, MAX_RECENTS,
@@ -261,6 +261,53 @@ test('client: describeSnapshot covers ready, detached, loading and not-a-repo', 
   assert.equal(detached.label, 'HEAD · deadbee')
   assert.equal(detached.state, 'detached')
   assert.equal(detached.current, null)
+})
+
+test('client: describeSummary mirrors the chip for nested repository summaries', () => {
+  const t = (key) => DICT.zh[key]
+  assert.equal(describeSummary(null, { t }).label, DICT.zh.notReady)
+
+  const ready = describeSummary(
+    { root: '/w/api', name: 'api', branch: 'main', detached: false, sha: 'abc1234', ahead: 2, behind: 1, modified: 3, untracked: 4, operation: null },
+    { t },
+  )
+  assert.equal(ready.label, 'main')
+  assert.deepEqual(ready.metrics.map((metric) => metric.text), ['↑2', '↓1', '●3', '✚4'])
+  assert.equal(ready.state, 'ready')
+  assert.equal(ready.metrics[0].title, DICT.zh.aheadTitle)
+
+  const busy = describeSummary(
+    { root: '/w/api', name: 'api', branch: 'main', detached: false, sha: 'abc1234', ahead: 0, behind: 0, modified: 0, untracked: 0, operation: 'merge' },
+    { t },
+  )
+  assert.equal(busy.state, 'busy')
+  assert.equal(busy.metrics[0].text, DICT.zh.opMerge)
+
+  const detached = describeSummary(
+    { root: '/w/x', name: 'x', branch: null, detached: true, sha: 'deadbee', ahead: 0, behind: 0, modified: 0, untracked: 0, operation: null },
+    { t },
+  )
+  assert.equal(detached.label, 'HEAD · deadbee')
+  assert.equal(detached.state, 'detached')
+})
+
+test('client: scanChips dedupes roots and drops the focused repository', () => {
+  const scan = {
+    repos: [
+      { root: '/w/a', name: 'a' },
+      { root: '/w/b', name: 'b' },
+      { root: '/w/a', name: 'a-again' },
+      { root: 42 },
+      null,
+    ],
+  }
+  assert.deepEqual(scanChips(scan, '/w/b').map((entry) => entry.name), ['a'])
+  assert.deepEqual(scanChips(null, '/w/a'), [])
+})
+
+test('client: stylesheet lays the repository chips out side by side', () => {
+  assert.match(CSS, /\.gbd-chips \{[^}]*display: flex/)
+  assert.match(CSS, /\.gbd-chips \{[^}]*flex-wrap: wrap/)
 })
 
 test('client: untracked files, an unfinished operation and the previous branch reach the view model', () => {

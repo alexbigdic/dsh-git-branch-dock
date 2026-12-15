@@ -86,6 +86,7 @@ window.__ModuleLoader__.load({
         remoteBranches: '个远端分支',
         remotesTruncated: '仅显示最近 {max} 个远端跟踪分支',
         truncated: '仅显示最近 {max} 个分支',
+        reposTruncated: '仅显示前 {max} 个子仓库',
         fetch: '获取远端更新（fetch）',
         fetching: '获取中…',
         fetched: '已 fetch',
@@ -174,6 +175,7 @@ window.__ModuleLoader__.load({
         remoteBranches: 'remote branches',
         remotesTruncated: 'Showing the {max} most recent remote-tracking branches',
         truncated: 'Showing the {max} most recent branches',
+        reposTruncated: 'Showing the first {max} nested repositories',
         fetch: 'Fetch remotes',
         fetching: 'Fetching…',
         fetched: 'Fetched',
@@ -241,6 +243,11 @@ window.__ModuleLoader__.load({
   width: calc(100% - var(--dsh-composer-side-clearance, 16px) - var(--dsh-composer-side-clearance, 16px));
   max-width: var(--dsh-composer-card-max-width, 912px);
   margin-inline: auto;
+}
+.gbd-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; min-width: 0; }
+.gbd-chip-more {
+  flex: 0 0 auto; padding: 0 6px; font-size: 11px; line-height: 1;
+  color: var(--dsw-alias-label-tertiary, #9ca3af);
 }
 .gbd-chip {
   display: inline-flex; align-items: center; gap: 6px;
@@ -798,6 +805,61 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Derive one nested repository chip's view model from a scan summary.
+     * Mirrors {@link describeSnapshot} for the compact host payload, which has
+     * no branch or remote lists.
+     * @param {object | null} summary - one `scan` entry, or null while unavailable.
+     * @param {{ t: (key: string) => string }} options - render state.
+     * @returns {{ label: string, metrics: object[], state: string, operation: string | null, branch: string | null }} view model.
+     */
+    function describeSummary(summary, options) {
+      const t = options.t
+      if (summary === null || summary === undefined || typeof summary !== 'object') {
+        return { label: t('notReady'), metrics: [], state: 'idle', operation: null, branch: null }
+      }
+      const detached = summary.detached === true
+      const branch = typeof summary.branch === 'string' && summary.branch.length > 0 ? summary.branch : null
+      const metrics = []
+      if (Number(summary.ahead) > 0) metrics.push({ kind: 'ahead', text: '↑' + summary.ahead, title: t('aheadTitle') })
+      if (Number(summary.behind) > 0) metrics.push({ kind: 'behind', text: '↓' + summary.behind, title: t('behindTitle') })
+      if (Number(summary.modified) > 0) metrics.push({ kind: 'dirty', text: '●' + summary.modified, title: t('dirtyTitle') })
+      if (Number(summary.untracked) > 0) metrics.push({ kind: 'untracked', text: '✚' + summary.untracked, title: t('untrackedTitle') })
+      const operation = typeof summary.operation === 'string' && summary.operation.length > 0 ? summary.operation : null
+      if (operation !== null) {
+        metrics.push({ kind: 'operation', text: operationLabel(operation, t), title: t('operationNote') })
+      }
+      return {
+        label: detached ? 'HEAD · ' + (typeof summary.sha === 'string' && summary.sha.length > 0 ? summary.sha : '?') : branch ?? 'HEAD',
+        metrics,
+        state: operation !== null ? 'busy' : detached ? 'detached' : 'ready',
+        operation,
+        branch: detached ? null : branch,
+      }
+    }
+
+    /**
+     * Keep the nested repositories worth a sibling chip: valid roots, in scan
+     * order, without the repository the primary chip already shows.
+     * @param {{ repos?: object[] } | null} scan - host scan payload.
+     * @param {string | null} excludeRoot - repository root rendered by the primary chip.
+     * @returns {object[]} sibling summaries.
+     */
+    function scanChips(scan, excludeRoot) {
+      const repos = scan !== null && scan !== undefined && Array.isArray(scan.repos) ? scan.repos : []
+      const seen = new Set()
+      const out = []
+      for (const entry of repos) {
+        if (entry === null || typeof entry !== 'object') continue
+        if (typeof entry.root !== 'string' || entry.root.length === 0) continue
+        if (entry.root === excludeRoot) continue
+        if (seen.has(entry.root)) continue
+        seen.add(entry.root)
+        out.push(entry)
+      }
+      return out
+    }
+
+    /**
      * Localized text for one classified host failure.
      * @param {{ code?: string, message?: string } | null} error - host error.
      * @param {boolean} zh - whether to answer in Chinese.
@@ -816,7 +878,7 @@ window.__ModuleLoader__.load({
 
     /**
      * POST one JSON verb on this plugin's host prefix.
-     * @param {string} verb - host route verb (`state`, `switch`, `fetch`, `rename`, `delete`).
+     * @param {string} verb - host route verb (`state`, `scan`, `switch`, `fetch`, `rename`, `delete`).
      * @param {object} body - request JSON.
      * @returns {Promise<object>} `{ ok: true, value, note }` or `{ ok: false, error }`.
      */
@@ -940,6 +1002,12 @@ window.__ModuleLoader__.load({
       const [repoOpen, setRepoOpen] = useState(false)
       const [repoInput, setRepoInput] = useState('')
 
+      // Nested repositories found under the scanned directory, shown as
+      // sibling chips. The focused repository (`directory`) is excluded from
+      // the siblings because the primary chip already renders it.
+      const [scan, setScan] = useState(null)
+      const [scanRoot, setScanRoot] = useState(sessionDirectory)
+
       const [snapshot, setSnapshot] = useState(null)
       const [loading, setLoading] = useState(false)
       const [failure, setFailure] = useState(null)
@@ -967,6 +1035,7 @@ window.__ModuleLoader__.load({
       const panelRef = useRef(null)
       const filterRef = useRef(null)
       const requestRef = useRef(0)
+      const scanRequestRef = useRef(0)
       const activeClass = useConfigField('activeClass', 'gbd-row-active', acceptNonEmptyString)
       const staleMs = useConfigField('staleMs', 5000, acceptNonNegativeNumber)
 
@@ -999,6 +1068,18 @@ window.__ModuleLoader__.load({
         }
       }, [directory])
 
+      const loadScan = useCallback(async () => {
+        if (scanRoot === '') {
+          setScan(null)
+          return
+        }
+        const id = scanRequestRef.current + 1
+        scanRequestRef.current = id
+        const result = await post('scan', { path: scanRoot })
+        if (scanRequestRef.current !== id) return
+        setScan(result.ok ? result.value : null)
+      }, [scanRoot])
+
       // New directory: drop the previous repository's facts before the round trip.
       useEffect(() => {
         setSnapshot(null)
@@ -1011,11 +1092,17 @@ window.__ModuleLoader__.load({
         setRepoOverride(null)
         setRepoOpen(false)
         setRepoInput('')
+        setScanRoot(sessionDirectory)
+        setScan(null)
       }, [sessionDirectory])
 
       useEffect(() => {
         void load()
       }, [load])
+
+      useEffect(() => {
+        void loadScan()
+      }, [loadScan])
 
       // Stale facts refresh on returning focus, throttled by the configured interval.
       useEffect(() => {
@@ -1037,12 +1124,14 @@ window.__ModuleLoader__.load({
         setRepoInput('')
         if (next === directory) return
         setRepoOverride(next)
+        setScanRoot(next)
       }
 
       const backToSessionRepo = () => {
         setRepoOverride(null)
         setRepoOpen(false)
         setRepoInput('')
+        setScanRoot(sessionDirectory)
       }
 
       const forgetRepo = (path) => {
@@ -1128,6 +1217,7 @@ window.__ModuleLoader__.load({
         }
         setSnapshot(result.value)
         setOpen(false)
+        void loadScan()
       }
 
       const createBranch = async () => {
@@ -1145,6 +1235,7 @@ window.__ModuleLoader__.load({
         }
         setSnapshot(result.value)
         setNewName('')
+        void loadScan()
         setStartPoint('')
         setCreateOpen(false)
         setOpen(false)
@@ -1164,6 +1255,7 @@ window.__ModuleLoader__.load({
         setFailure(null)
         setSnapshot(result.value)
         setFetchDone(true)
+        void loadScan()
       }
 
       const submitRename = async () => {
@@ -1180,6 +1272,7 @@ window.__ModuleLoader__.load({
         }
         setSnapshot(result.value)
         setRenaming(null)
+        void loadScan()
         setRenameValue('')
         setDeleting(null)
       }
@@ -1199,6 +1292,7 @@ window.__ModuleLoader__.load({
         }
         setSnapshot(result.value)
         setDeleting(null)
+        void loadScan()
         setRenaming(null)
         setForceBranch(null)
       }
@@ -1230,6 +1324,7 @@ window.__ModuleLoader__.load({
           }
           setSnapshot(result.value)
           setOpen(false)
+          void loadScan()
         })()
       }
 
@@ -1329,34 +1424,49 @@ window.__ModuleLoader__.load({
 
       const repo = snapshot !== null && snapshot.repo === true ? snapshot : null
       const nonRepo = snapshot !== null && snapshot.repo === false
-      if (nonRepo && repoOverride === null) return null
       const effectiveFailure = failure ?? (nonRepo ? { code: 'not-a-repo' } : null)
 
       const view = describeSnapshot(nonRepo ? null : snapshot, { loading, failure: effectiveFailure, t })
-      if (view.hidden) return null
+      // Nested repositories found under the scanned directory, minus the one
+      // the primary chip already shows. They keep the dock visible even when
+      // the Session directory itself is not a repository.
+      const siblingRepos = scanChips(scan, repo !== null ? repo.root : directory)
+      if (view.hidden && siblingRepos.length === 0) return null
       // Outside the Session directory the chip names the repository it shows.
-      const label = repoOverride !== null ? repoLabel(directory) + ' · ' + view.label : view.label
-      const currentBranch = view.current
-      const previousBranch = view.previous
-      const metrics = view.metrics.map((metric) => h(
+      const label = view.hidden
+        ? repoLabel(directory)
+        : repoOverride !== null
+          ? repoLabel(directory) + ' · ' + view.label
+          : view.label
+      const currentBranch = view.hidden ? null : view.current
+      const previousBranch = view.hidden ? null : view.previous
+      const metrics = (view.hidden ? [] : view.metrics).map((metric) => h(
         'span',
         { className: 'gbd-chip-metrics', title: metric.title, key: metric.kind, 'data-kind': metric.kind },
         metric.text,
       ))
+      const scanLimit = repo !== null && repo.limits !== null && typeof repo.limits === 'object'
+        && Number.isInteger(repo.limits.scanRepos) && repo.limits.scanRepos > 0
+        ? repo.limits.scanRepos
+        : 12
+      const scanTruncated = scan !== null && scan.truncated === true
 
       const chip = h(
         'button',
         {
           type: 'button',
+          key: 'primary',
           className: 'gbd-chip',
           'data-open': open ? 'true' : undefined,
-          'data-state': view.state,
-          title: repo !== null
-            ? repo.root
-              + (repo.upstream !== null ? '\n↑' + repo.ahead + ' ↓' + repo.behind + ' · ' + repo.upstream : '')
-              + (repo.untracked > 0 ? '\n' + t('untrackedTitle') + ': ' + repo.untracked : '')
-              + (view.operation !== null ? '\n' + t('operationNote') : '')
-            : label,
+          'data-state': view.hidden ? 'idle' : view.state,
+          title: view.hidden
+            ? directory
+            : repo !== null
+              ? repo.root
+                + (repo.upstream !== null ? '\n↑' + repo.ahead + ' ↓' + repo.behind + ' · ' + repo.upstream : '')
+                + (repo.untracked > 0 ? '\n' + t('untrackedTitle') + ': ' + repo.untracked : '')
+                + (view.operation !== null ? '\n' + t('operationNote') : '')
+              : label,
           'aria-haspopup': 'dialog',
           'aria-expanded': open ? 'true' : 'false',
           'aria-label': t('branches') + ': ' + label,
@@ -1371,6 +1481,52 @@ window.__ModuleLoader__.load({
         metrics,
         h('span', { className: 'gbd-chip-caret', key: 'caret' }, '▾'),
       )
+
+      const siblingChips = siblingRepos.map((entry) => {
+        const summaryView = describeSummary(entry, { t })
+        const entryName = typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : repoLabel(entry.root)
+        const siblingMetrics = summaryView.metrics.map((metric) => h(
+          'span',
+          { className: 'gbd-chip-metrics', title: metric.title, key: metric.kind, 'data-kind': metric.kind },
+          metric.text,
+        ))
+        return h(
+          'button',
+          {
+            type: 'button',
+            key: entry.root,
+            className: 'gbd-chip gbd-chip-sibling',
+            'data-repo': 'true',
+            'data-state': summaryView.state,
+            title: entry.root
+              + (typeof entry.upstream === 'string' && entry.upstream.length > 0 ? '\n↑' + entry.ahead + ' ↓' + entry.behind + ' · ' + entry.upstream : '')
+              + (Number(entry.untracked) > 0 ? '\n' + t('untrackedTitle') + ': ' + entry.untracked : '')
+              + (summaryView.operation !== null ? '\n' + t('operationNote') : ''),
+            'aria-haspopup': 'dialog',
+            'aria-expanded': 'false',
+            'aria-label': t('branches') + ': ' + entryName + ' · ' + summaryView.label,
+            onClick: () => {
+              setRepoOverride(entry.root)
+              setOpen(true)
+            },
+          },
+          h('span', { className: 'gbd-chip-icon', key: 'icon' }, h(BranchIcon)),
+          h('span', { className: 'gbd-chip-label', key: 'label' }, entryName + ' · ' + summaryView.label),
+          siblingMetrics,
+          h('span', { className: 'gbd-chip-caret', key: 'caret' }, '▾'),
+        )
+      })
+      const scanNote = scanTruncated
+        ? h(
+          'span',
+          {
+            className: 'gbd-chip-more',
+            key: 'scan-more',
+            title: t('reposTruncated').replace('{max}', String(scanLimit)),
+          },
+          '…',
+        )
+        : null
 
       let panel = null
       if (open && repo !== null && pos !== null) {
@@ -1821,7 +1977,7 @@ window.__ModuleLoader__.load({
 
       // Recovery panel: an override path that is not a git repository (or is
       // outside the workspace registry) must still offer a way back.
-      if (panel === null && open && pos !== null && repo === null && directory !== '') {
+      if (panel === null && open && pos !== null && repo === null && directory !== '' && effectiveFailure !== null) {
         panel = h(
           'div',
           {
@@ -1869,7 +2025,12 @@ window.__ModuleLoader__.load({
         ? createPortal(panel, document.body)
         : panel
 
-      return h(Fragment, null, h('div', { className: 'gbd-wrap' }, chip), portaled)
+      return h(
+        Fragment,
+        null,
+        h('div', { className: 'gbd-wrap' }, h('div', { className: 'gbd-chips' }, chip, ...siblingChips, scanNote)),
+        portaled,
+      )
     }
 
     BranchBar.displayName = 'GitBranchDockChip'
@@ -1954,6 +2115,8 @@ window.__ModuleLoader__.load({
       __test: {
         selectDirectory,
         describeSnapshot,
+        describeSummary,
+        scanChips,
         relativeTime,
         filterBranches,
         repoLabel,

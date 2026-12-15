@@ -26,6 +26,7 @@ import {
   readOperation,
   readRepoState,
   resolveWorkspacePath,
+  scanRepositories,
 } from '../index.js'
 
 const git = (cwd, ...args) =>
@@ -197,6 +198,22 @@ test('host: state reports a non-repository workspace as repo:false', async (t) =
   const result = await call(handler, { url: '/git-branch/state', body: { path: root } })
   assert.equal(result.status, 200)
   assert.deepEqual(result.json, { ok: true, value: { repo: false } })
+})
+
+test('host: scan route lists nested repositories inside the workspace', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'gbd-scan-route-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  mkdirSync(join(root, 'child'))
+  makeRepo(join(root, 'child'))
+  const { ctx } = makeContext([root])
+  const handler = createRequestHandler(ctx)
+
+  const result = await call(handler, { url: '/git-branch/scan', body: { path: root } })
+  assert.equal(result.status, 200)
+  assert.equal(result.json.ok, true)
+  assert.deepEqual(result.json.value.repos.map((entry) => entry.name), ['child'])
+  assert.equal(result.json.value.truncated, false)
+  assert.equal(result.json.value.repos[0].root, realpathSync(join(root, 'child')))
 })
 
 test('host: state reads branch, branches, dirty count and upstream', async (t) => {
@@ -642,7 +659,71 @@ test('host: configured list caps truncate local and remote branches', async (t) 
   assert.equal(state.branches.length, 2)
   assert.equal(state.remotesTruncated, true)
   assert.equal(state.remotes.flatMap((group) => group.branches).length, 1)
-  assert.deepEqual(state.limits, { maxBranches: 2, maxRemotes: 1, protectedBranches: [] })
+  assert.deepEqual(state.limits, {
+    maxBranches: 2,
+    maxRemotes: 1,
+    scanDepth: 2,
+    scanRepos: 12,
+    protectedBranches: [],
+  })
+})
+
+test('host: scan finds nested repositories two levels deep and stops at a repository root', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'gbd-scan-'))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  // depth 1
+  mkdirSync(join(base, 'alpha'))
+  makeRepo(join(base, 'alpha'))
+  // depth 2 through a plain directory
+  mkdirSync(join(base, 'beta', 'gamma'), { recursive: true })
+  makeRepo(join(base, 'beta', 'gamma'))
+  // depth 3: beyond the default
+  mkdirSync(join(base, 'beta', 'gamma', 'delta'))
+  makeRepo(join(base, 'beta', 'gamma', 'delta'))
+  // skipped: node_modules and hidden directories
+  mkdirSync(join(base, 'node_modules', 'vendored'), { recursive: true })
+  makeRepo(join(base, 'node_modules', 'vendored'))
+  mkdirSync(join(base, '.hidden', 'inner'), { recursive: true })
+  makeRepo(join(base, '.hidden', 'inner'))
+  // a repository nested inside another repository is not descended into
+  mkdirSync(join(base, 'alpha', 'vendor', 'thing'), { recursive: true })
+  makeRepo(join(base, 'alpha', 'vendor', 'thing'))
+  writeFileSync(join(base, 'notes.txt'), 'plain\n')
+
+  const scan = await scanRepositories(base)
+  assert.deepEqual(scan.repos.map((entry) => entry.name).sort(), ['alpha', 'gamma'])
+  assert.equal(scan.truncated, false)
+  const alpha = scan.repos.find((entry) => entry.name === 'alpha')
+  assert.equal(alpha.root, join(base, 'alpha'))
+  assert.equal(typeof alpha.branch, 'string')
+  assert.equal(alpha.detached, false)
+  assert.equal(alpha.operation, null)
+  assert.equal(alpha.modified, 0)
+  // The nested repository under alpha/vendor is untracked, but never listed
+  // as its own entry: the walk stops at alpha's root.
+  assert.equal(alpha.untracked, 1)
+})
+
+test('host: scan honours depth and repository caps', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'gbd-scan-caps-'))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  mkdirSync(join(base, 'one'))
+  makeRepo(join(base, 'one'))
+  mkdirSync(join(base, 'two'))
+  makeRepo(join(base, 'two'))
+
+  // Depth 0 keeps only the scanned directory itself (not a repository here).
+  const shallow = await scanRepositories(base, { scanDepth: 0 })
+  assert.deepEqual(shallow.repos, [])
+
+  // Depth 1 reaches direct children only.
+  const oneLevel = await scanRepositories(base, { scanDepth: 1 })
+  assert.deepEqual(oneLevel.repos.map((entry) => entry.name).sort(), ['one', 'two'])
+
+  // A repository cap stops the walk and reports truncation.
+  const capped = await scanRepositories(base, { scanDepth: 2, scanRepos: 1 })
+  assert.equal(capped.repos.length, 1)
+  assert.equal(capped.truncated, true)
 })
 
 test('host: rename and delete move local branches with safe refusal codes', async (t) => {
