@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Git branch switcher",
+    "description": "Shows the git branch of the session directory right above the composer, with ahead/behind/dirty markers; open it to filter, refresh, switch to a local branch, click a remote branch to check it out locally, create a branch from HEAD or any local/remote start point, and fetch explicitly (⇣). Never pushes or fetches automatically; only inside a registered workspace."
+  }
+}

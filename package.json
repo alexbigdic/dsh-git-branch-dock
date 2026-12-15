@@ -1,0 +1,56 @@
+{
+  "name": "dsh-git-branch-dock",
+  "version": "0.6.0",
+  "description": "Composer-dock git branch chip: shows the current branch above the input box, switches local/remote branches, fetches, and renames/deletes safely.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alexbigdic/dsh-git-branch-dock.git"
+  },
+  "homepage": "https://github.com/alexbigdic/dsh-git-branch-dock#readme",
+  "bugs": {
+    "url": "https://github.com/alexbigdic/dsh-git-branch-dock/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "license": "MIT",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "git",
+    "branch",
+    "composer",
+    "worktree"
+  ],
+  "engines": {
+    "dsh": "^0.2.3-alpha.2 || ^0.3.0-rc.1"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "^3.20.0"
+  }
+}
