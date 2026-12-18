@@ -14,6 +14,7 @@ import {
   Config,
   classifyMutateFailure,
   classifyFetchFailure,
+  classifyPushFailure,
   classifySwitchFailure,
   createRequestHandler,
   groupRemoteRefs,
@@ -724,6 +725,76 @@ test('host: scan honours depth and repository caps', async (t) => {
   const capped = await scanRepositories(base, { scanDepth: 2, scanRepos: 1 })
   assert.equal(capped.repos.length, 1)
   assert.equal(capped.truncated, true)
+})
+
+test('host: push updates the upstream and reports a fresh snapshot', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'gbd-push-'))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const { root, main, remote } = makeRemotePair(base)
+  git(root, 'branch', '--set-upstream-to=origin/' + main, main)
+  writeFileSync(join(root, 'b.txt'), 'two\n')
+  git(root, 'add', '-A')
+  git(root, 'commit', '-q', '-m', 'second')
+  const { ctx } = makeContext([root])
+  const handler = createRequestHandler(ctx)
+
+  const pushed = await call(handler, { url: '/git-branch/push', body: { path: root } })
+  assert.equal(pushed.status, 200)
+  assert.equal(pushed.json.ok, true)
+  assert.equal(pushed.json.value.ahead, 0)
+  assert.equal(pushed.json.value.behind, 0)
+  assert.equal(git(remote, 'rev-parse', main), git(root, 'rev-parse', 'HEAD'))
+})
+
+test('host: push without an upstream is refused before git runs', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'gbd-push-noup-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  makeRepo(root)
+  const { ctx } = makeContext([root])
+  const handler = createRequestHandler(ctx)
+
+  const refused = await call(handler, { url: '/git-branch/push', body: { path: root } })
+  assert.equal(refused.status, 409)
+  assert.equal(refused.json.error.code, 'no-upstream')
+})
+
+test('host: push of a diverged branch is rejected and force push honours protection', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'gbd-push-reject-'))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const { root, main, remote } = makeRemotePair(base)
+  git(root, 'branch', '--set-upstream-to=origin/' + main, main)
+  // Another clone moves the remote forward, so the local branch diverges.
+  const other = join(base, 'other')
+  execFileSync('git', ['clone', '-q', remote, other], { stdio: 'ignore' })
+  git(other, 'config', 'user.email', 'dock@example.test')
+  git(other, 'config', 'user.name', 'Dock Test')
+  writeFileSync(join(other, 'c.txt'), 'three\n')
+  git(other, 'add', '-A')
+  git(other, 'commit', '-q', '-m', 'remote work')
+  git(other, 'push', '-q', 'origin', main)
+  writeFileSync(join(root, 'b.txt'), 'two\n')
+  git(root, 'add', '-A')
+  git(root, 'commit', '-q', '-m', 'local work')
+
+  const { ctx } = makeContext([root])
+  const handler = createRequestHandler(ctx)
+  const rejected = await call(handler, { url: '/git-branch/push', body: { path: root } })
+  assert.equal(rejected.status, 409)
+  assert.equal(rejected.json.error.code, 'push-rejected')
+
+  const guarded = createRequestHandler(ctx, { protectedBranches: [main] })
+  const forced = await call(guarded, { url: '/git-branch/push', body: { path: root, force: true } })
+  assert.equal(forced.status, 409)
+  assert.equal(forced.json.error.code, 'push-protected')
+})
+
+test('host: push failure classifier covers upstream, rejection, auth, network and timeout', () => {
+  assert.equal(classifyPushFailure('fatal: The current branch x has no upstream branch', 128).code, 'no-upstream')
+  assert.equal(classifyPushFailure(' ! [rejected] main -> main (non-fast-forward)', 1).code, 'push-rejected')
+  assert.equal(classifyPushFailure('remote: Permission to x denied\nfatal: Authentication failed', 128).code, 'push-auth')
+  assert.equal(classifyPushFailure('fatal: unable to access https://x: Could not resolve host: x', 128).code, 'push-network')
+  assert.equal(classifyPushFailure('', 124, true).code, 'push-timeout')
+  assert.equal(classifyPushFailure('something odd', 1).code, 'push-failed')
 })
 
 test('host: rename and delete move local branches with safe refusal codes', async (t) => {

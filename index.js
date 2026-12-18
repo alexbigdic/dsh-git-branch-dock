@@ -15,6 +15,9 @@
  * - `/git-branch/fetch`  runs one explicit `git fetch --prune` behind the same
  *   per-repository lock and answers with the fresh snapshot. Nothing fetches
  *   automatically.
+ * - `/git-branch/push`   runs one explicit `git push` (or `--force-with-lease`
+ *   after a confirmed second step) for the current branch's upstream, behind
+ *   the same per-repository lock. Nothing pushes automatically.
  * - `/git-branch/rename` renames one local branch (`git branch -m`);
  * - `/git-branch/delete` deletes one fully merged local branch (`git branch -d`).
  *
@@ -42,6 +45,7 @@ const ROUTE = '/git-branch'
 
 const GIT_TIMEOUT_MS = 15_000
 const FETCH_TIMEOUT_MS = 60_000
+const PUSH_TIMEOUT_MS = 60_000
 const GIT_MAX_BUFFER = 4 * 1024 * 1024
 const MAX_BODY_BYTES = 64 * 1024
 const MAX_BRANCHES = 500
@@ -610,6 +614,56 @@ export function classifyFetchFailure(stderr, exitCode, timedOut = false) {
 }
 
 /**
+ * Map one failed `git push` into a stable code plus a short message. Ordering
+ * matters: a rejected non-fast-forward and an auth refusal both mention the
+ * remote, so the specific phrases are matched before the network fallback.
+ * @param {string} stderr - git's stderr.
+ * @param {number} exitCode - git's exit code (127 means git itself was missing).
+ * @param {boolean} [timedOut] - whether the invocation hit its deadline.
+ * @returns {{ code: string, message: string }} classified failure.
+ */
+export function classifyPushFailure(stderr, exitCode, timedOut = false) {
+  const text = stderr.trim()
+  if (timedOut) {
+    return { code: 'push-timeout', message: 'git push did not finish before the timeout.' }
+  }
+  if (exitCode === 127) {
+    return { code: 'git-unavailable', message: 'git executable is not available on PATH.' }
+  }
+  if (/has no upstream branch|no upstream branch/i.test(text)) {
+    return {
+      code: 'no-upstream',
+      message: 'The current branch has no upstream. Push it once with -u from a terminal first.',
+    }
+  }
+  if (/\[rejected\]|non-fast-forward|fetch first|Updates were rejected/i.test(text)) {
+    return {
+      code: 'push-rejected',
+      message: 'The remote has commits you do not have. Fetch and integrate them first; force push is a separate, confirmed step.',
+    }
+  }
+  if (/protected branch|protected branch hook declined|GH006|pre-receive hook declined/i.test(text)) {
+    return { code: 'push-protected', message: 'The remote refused the update because the branch is protected.' }
+  }
+  if (/Authentication failed|could not read Username|could not read Password|terminal prompts disabled|Permission denied|publickey|Host key verification failed|access denied/i.test(text)) {
+    return {
+      code: 'push-auth',
+      message: 'The remote refused authentication. Check credentials, SSH keys or access rights.',
+    }
+  }
+  if (/Could not resolve host|unable to access|Failed to connect|Connection timed out|Network is unreachable|Could not connect|Temporary failure in name resolution|Operation timed out/i.test(text)) {
+    return { code: 'push-network', message: 'Could not reach the remote. Check the network or the remote URL.' }
+  }
+  const tail = text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .slice(-3)
+    .join(' ')
+  return { code: 'push-failed', message: tail.slice(0, 400) || 'git push failed.' }
+}
+
+/**
  * Map one failed `git branch -m|-d` into a stable code plus a short message.
  * @param {'rename' | 'delete'} operation - the attempted mutation.
  * @param {string} stderr - git's stderr.
@@ -1045,6 +1099,45 @@ export function createRequestHandler(ctx, limits = {}) {
         )
         if (result.code !== 0) {
           const failure = classifyFetchFailure(result.err, result.code, result.timedOut === true)
+          sendError(response, 409, failure.code, failure.message)
+          return
+        }
+        sendJson(response, 200, { ok: true, value: await repoRead(root), note: null })
+        return
+      }
+
+      if (route === '/push') {
+        const top = await runGit(cwd, ['rev-parse', '--show-toplevel'])
+        if (top.code !== 0 || top.out.trim().length === 0) {
+          sendError(response, 400, 'not-a-repo', 'that directory is not a git repository')
+          return
+        }
+        const root = top.out.trim()
+        const upstream = await runGit(root, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'])
+        if (upstream.code !== 0 || upstream.out.trim().length === 0) {
+          sendError(
+            response,
+            409,
+            'no-upstream',
+            'the current branch has no upstream; push it once with -u from a terminal first',
+          )
+          return
+        }
+        const force = body.force === true
+        if (force) {
+          const head = await runGit(root, ['symbolic-ref', '--short', '-q', 'HEAD'])
+          const branch = head.code === 0 ? head.out.trim() : ''
+          const protectedNames = Array.isArray(limits.protectedBranches) ? limits.protectedBranches : []
+          if (branch.length > 0 && protectedNames.some((pattern) => matchBranchPattern(branch, pattern))) {
+            sendError(response, 409, 'push-protected', 'that branch is protected from force push')
+            return
+          }
+        }
+        const result = await withRepoLock(root, () =>
+          runGit(root, force ? ['push', '--force-with-lease'] : ['push'], { timeoutMs: PUSH_TIMEOUT_MS }),
+        )
+        if (result.code !== 0) {
+          const failure = classifyPushFailure(result.err, result.code, result.timedOut === true)
           sendError(response, 409, failure.code, failure.message)
           return
         }

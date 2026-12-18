@@ -90,6 +90,12 @@ window.__ModuleLoader__.load({
         fetch: '获取远端更新（fetch）',
         fetching: '获取中…',
         fetched: '已 fetch',
+        push: '推送当前分支（push）',
+        pushing: '推送中…',
+        pushed: '已推送',
+        forcePushOffer: '强制推送',
+        forcePush: '确认强制推送',
+        forcePushBody: '会用 --force-with-lease 覆盖远端分支，先二次确认；受保护分支永不允许。',
         rename: '重命名分支',
         renamePlaceholder: '新分支名',
         renameConfirm: '重命名',
@@ -134,6 +140,13 @@ window.__ModuleLoader__.load({
           'fetch-network': '无法连接远端，请检查网络或远端地址。',
           'fetch-remote': '无法读取远端仓库，请检查地址、凭据与权限。',
           'fetch-failed': 'git fetch 失败，详见宿主信息。',
+          'no-upstream': '当前分支没有 upstream，请先在终端用 git push -u 建立跟踪。',
+          'push-timeout': 'git push 超时，请检查网络或远端后重试。',
+          'push-rejected': '远端有本地没有的提交，请先 fetch 并合并/变基；强制推送需单独确认。',
+          'push-auth': '远端拒绝了认证，请检查凭据、SSH 密钥或权限。',
+          'push-network': '无法连接远端，请检查网络或远端地址。',
+          'push-protected': '远端拒绝更新：该分支受保护。',
+          'push-failed': 'git push 失败，详见宿主信息。',
           'switch-failed': 'git 拒绝切换，详见下方信息。',
           unreachable: '无法连接宿主路由，请确认 DSH 仍在运行。',
           'bad-response': '宿主返回了无法识别的响应。',
@@ -179,6 +192,12 @@ window.__ModuleLoader__.load({
         fetch: 'Fetch remotes',
         fetching: 'Fetching…',
         fetched: 'Fetched',
+        push: 'Push the current branch',
+        pushing: 'Pushing…',
+        pushed: 'Pushed',
+        forcePushOffer: 'Force push',
+        forcePush: 'Confirm force push',
+        forcePushBody: 'Overwrites the remote branch with --force-with-lease after a second confirmation; protected branches are never allowed.',
         rename: 'Rename branch',
         renamePlaceholder: 'New branch name',
         renameConfirm: 'Rename',
@@ -223,6 +242,13 @@ window.__ModuleLoader__.load({
           'fetch-network': 'Could not reach the remote; check the network or remote URL.',
           'fetch-remote': 'Could not read the remote repository; check its URL, credentials and permissions.',
           'fetch-failed': 'git fetch failed; see the host message below.',
+          'no-upstream': 'The current branch has no upstream; push it once with git push -u in a terminal.',
+          'push-timeout': 'git push timed out; check the network or remote and retry.',
+          'push-rejected': 'The remote has commits you do not have. Fetch and integrate them first; force push needs its own confirmation.',
+          'push-auth': 'The remote refused authentication; check credentials, SSH keys or permissions.',
+          'push-network': 'Could not reach the remote; check the network or remote URL.',
+          'push-protected': 'The remote refused the update: that branch is protected.',
+          'push-failed': 'git push failed; see the host message below.',
           'switch-failed': 'git refused to switch; see the message below.',
           unreachable: 'Cannot reach the host route; check that DSH is still running.',
           'bad-response': 'The host returned an unrecognized response.',
@@ -607,6 +633,20 @@ window.__ModuleLoader__.load({
       return patterns.some((pattern) => matchBranchPattern(name, pattern))
     }
 
+    /**
+     * Whether the second, confirmed force-push step may be offered. A rejected
+     * push is the only trigger, and a protected branch never qualifies.
+     * @param {{ code?: string } | null} failure - last push failure.
+     * @param {string | null} branch - checked-out branch, null when detached.
+     * @param {string[] | undefined} patterns - `limits.protectedBranches`.
+     * @returns {boolean} true when the offer should be rendered.
+     */
+    function canOfferForcePush(failure, branch, patterns) {
+      if (failure === null || typeof failure !== 'object' || failure.code !== 'push-rejected') return false
+      if (branch === null) return false
+      return !isProtectedBranch(branch, patterns)
+    }
+
     /** localStorage key holding the recently opened repositories. */
     const RECENTS_KEY = 'dsh-git-branch-dock:repos'
     /** Maximum remembered repositories. */
@@ -878,7 +918,7 @@ window.__ModuleLoader__.load({
 
     /**
      * POST one JSON verb on this plugin's host prefix.
-     * @param {string} verb - host route verb (`state`, `scan`, `switch`, `fetch`, `rename`, `delete`).
+     * @param {string} verb - host route verb (`state`, `scan`, `switch`, `create`, `fetch`, `push`, `rename`, `delete`).
      * @param {object} body - request JSON.
      * @returns {Promise<object>} `{ ok: true, value, note }` or `{ ok: false, error }`.
      */
@@ -1011,6 +1051,14 @@ window.__ModuleLoader__.load({
       const [snapshot, setSnapshot] = useState(null)
       const [loading, setLoading] = useState(false)
       const [failure, setFailure] = useState(null)
+      // The switcher can target a nested repository without moving the primary
+      // chip: `panelRepo` is that path (null means the primary repository) and
+      // `panelSnapshot` its own state, so the chip and the popover never share
+      // one snapshot.
+      const [panelRepo, setPanelRepo] = useState(null)
+      const [panelSnapshot, setPanelSnapshot] = useState(null)
+      const [panelLoading, setPanelLoading] = useState(false)
+      const [panelFailure, setPanelFailure] = useState(null)
       const [open, setOpen] = useState(false)
       const [query, setQuery] = useState('')
       const [switching, setSwitching] = useState(null)
@@ -1021,6 +1069,10 @@ window.__ModuleLoader__.load({
       const [fetching, setFetching] = useState(false)
       const [fetchFailure, setFetchFailure] = useState(null)
       const [fetchDone, setFetchDone] = useState(false)
+      const [pushing, setPushing] = useState(false)
+      const [pushFailure, setPushFailure] = useState(null)
+      const [pushDone, setPushDone] = useState(false)
+      const [forcePushArmed, setForcePushArmed] = useState(false)
       const [startPoint, setStartPoint] = useState('')
       const [pos, setPos] = useState(null)
       const [activeIndex, setActiveIndex] = useState(-1)
@@ -1036,6 +1088,7 @@ window.__ModuleLoader__.load({
       const filterRef = useRef(null)
       const requestRef = useRef(0)
       const scanRequestRef = useRef(0)
+      const panelRequestRef = useRef(0)
       const activeClass = useConfigField('activeClass', 'gbd-row-active', acceptNonEmptyString)
       const staleMs = useConfigField('staleMs', 5000, acceptNonNegativeNumber)
 
@@ -1080,11 +1133,45 @@ window.__ModuleLoader__.load({
         setScan(result.ok ? result.value : null)
       }, [scanRoot])
 
+      // Popover target: the nested repository selected from a sibling chip, or
+      // the primary repository when no sibling is active.
+      const panelPath = panelRepo ?? directory
+      const panelSource = panelRepo !== null ? panelSnapshot : snapshot
+
+      const loadPanel = useCallback(async () => {
+        if (panelRepo === null) {
+          setPanelSnapshot(null)
+          setPanelFailure(null)
+          return
+        }
+        const id = panelRequestRef.current + 1
+        panelRequestRef.current = id
+        setPanelLoading(true)
+        const result = await post('state', { path: panelRepo })
+        if (panelRequestRef.current !== id) return
+        setPanelLoading(false)
+        if (!result.ok) {
+          setPanelFailure(result.error)
+          return
+        }
+        setPanelFailure(null)
+        setPanelSnapshot(result.value)
+      }, [panelRepo])
+
+      // Writes that target the popover's repository land in its own snapshot.
+      const applyPanelSnapshot = (value) => {
+        if (panelRepo !== null) setPanelSnapshot(value)
+        else setSnapshot(value)
+      }
+
       // New directory: drop the previous repository's facts before the round trip.
       useEffect(() => {
         setSnapshot(null)
         setFailure(null)
         setOpen(false)
+        setPanelRepo(null)
+        setPanelSnapshot(null)
+        setPanelFailure(null)
       }, [directory])
 
       // A new Session directory wins over a page-local repository override.
@@ -1103,6 +1190,23 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         void loadScan()
       }, [loadScan])
+
+      // A sibling chip opened the switcher: read that repository's own state.
+      useEffect(() => {
+        if (!open || panelRepo === null) return
+        // Never show the previous target's rows while the new one loads.
+        setPanelSnapshot(null)
+        setPanelFailure(null)
+        void loadPanel()
+      }, [open, panelRepo, loadPanel])
+
+      // Closing forgets the popover's target; the next open starts at the chip.
+      useEffect(() => {
+        if (open) return
+        setPanelRepo(null)
+        setPanelSnapshot(null)
+        setPanelFailure(null)
+      }, [open])
 
       // Stale facts refresh on returning focus, throttled by the configured interval.
       useEffect(() => {
@@ -1209,13 +1313,13 @@ window.__ModuleLoader__.load({
         if (switching !== null || creating) return
         setSwitching(branch)
         setFailure(null)
-        const result = await post('switch', { path: directory, branch })
+        const result = await post('switch', { path: panelPath, branch })
         setSwitching(null)
         if (!result.ok) {
           setFailure(result.error)
           return
         }
-        setSnapshot(result.value)
+        applyPanelSnapshot(result.value)
         setOpen(false)
         void loadScan()
       }
@@ -1225,7 +1329,7 @@ window.__ModuleLoader__.load({
         if (name.length === 0 || creating) return
         setCreating(true)
         setCreateFailure(null)
-        const payload = { path: directory, branch: name, create: true }
+        const payload = { path: panelPath, branch: name, create: true }
         if (startPoint !== '') payload.startPoint = startPoint
         const result = await post('switch', payload)
         setCreating(false)
@@ -1233,7 +1337,7 @@ window.__ModuleLoader__.load({
           setCreateFailure(result.error)
           return
         }
-        setSnapshot(result.value)
+        applyPanelSnapshot(result.value)
         setNewName('')
         void loadScan()
         setStartPoint('')
@@ -1246,15 +1350,36 @@ window.__ModuleLoader__.load({
         setFetching(true)
         setFetchFailure(null)
         setFetchDone(false)
-        const result = await post('fetch', { path: directory })
+        setPushFailure(null)
+        setPushDone(false)
+        setForcePushArmed(false)
+        const result = await post('fetch', { path: panelPath })
         setFetching(false)
         if (!result.ok) {
           setFetchFailure(result.error)
           return
         }
         setFailure(null)
-        setSnapshot(result.value)
+        applyPanelSnapshot(result.value)
         setFetchDone(true)
+        void loadScan()
+      }
+
+      const pushRemote = async (force = false) => {
+        if (pushing || fetching || switching !== null || creating) return
+        setPushing(true)
+        setPushFailure(null)
+        setPushDone(false)
+        setForcePushArmed(false)
+        const result = await post('push', { path: panelPath, force: force === true })
+        setPushing(false)
+        if (!result.ok) {
+          setPushFailure(result.error)
+          return
+        }
+        setFailure(null)
+        applyPanelSnapshot(result.value)
+        setPushDone(true)
         void loadScan()
       }
 
@@ -1264,13 +1389,13 @@ window.__ModuleLoader__.load({
         if (next.length === 0) return
         setRenamingBusy(true)
         setActionFailure(null)
-        const result = await post('rename', { path: directory, branch: renaming, newName: next })
+        const result = await post('rename', { path: panelPath, branch: renaming, newName: next })
         setRenamingBusy(false)
         if (!result.ok) {
           setActionFailure(result.error)
           return
         }
-        setSnapshot(result.value)
+        applyPanelSnapshot(result.value)
         setRenaming(null)
         void loadScan()
         setRenameValue('')
@@ -1281,7 +1406,7 @@ window.__ModuleLoader__.load({
         if (deletingBusy) return
         setDeletingBusy(true)
         setActionFailure(null)
-        const result = await post('delete', { path: directory, branch, force })
+        const result = await post('delete', { path: panelPath, branch, force })
         setDeletingBusy(false)
         if (!result.ok) {
           setActionFailure(result.error)
@@ -1290,7 +1415,7 @@ window.__ModuleLoader__.load({
           setForceBranch(result.error !== null && result.error.code === 'branch-unmerged' ? branch : null)
           return
         }
-        setSnapshot(result.value)
+        applyPanelSnapshot(result.value)
         setDeleting(null)
         void loadScan()
         setRenaming(null)
@@ -1302,8 +1427,8 @@ window.__ModuleLoader__.load({
       const chooseRemote = (remote, entry) => {
         if (switching !== null || creating || fetching) return
         const localName = localNameForRemote(remote, entry)
-        const localExists = snapshot !== null && snapshot.repo === true && Array.isArray(snapshot.branches)
-          && snapshot.branches.some((item) => item.name === localName)
+        const localExists = panelSource !== null && panelSource.repo === true && Array.isArray(panelSource.branches)
+          && panelSource.branches.some((item) => item.name === localName)
         if (localExists) {
           void choose(localName)
           return
@@ -1312,7 +1437,7 @@ window.__ModuleLoader__.load({
           setSwitching(entry.name)
           setFailure(null)
           const result = await post('switch', {
-            path: directory,
+            path: panelPath,
             branch: localName,
             create: true,
             startPoint: entry.name,
@@ -1322,7 +1447,7 @@ window.__ModuleLoader__.load({
             setFailure(result.error)
             return
           }
-          setSnapshot(result.value)
+          applyPanelSnapshot(result.value)
           setOpen(false)
           void loadScan()
         })()
@@ -1426,20 +1551,21 @@ window.__ModuleLoader__.load({
       const nonRepo = snapshot !== null && snapshot.repo === false
       const effectiveFailure = failure ?? (nonRepo ? { code: 'not-a-repo' } : null)
 
-      const view = describeSnapshot(nonRepo ? null : snapshot, { loading, failure: effectiveFailure, t })
+      const view = describeSnapshot(snapshot, { loading, failure: effectiveFailure, t })
       // Nested repositories found under the scanned directory, minus the one
       // the primary chip already shows. They keep the dock visible even when
       // the Session directory itself is not a repository.
       const siblingRepos = scanChips(scan, repo !== null ? repo.root : directory)
-      if (view.hidden && siblingRepos.length === 0) return null
+      if (nonRepo && repoOverride === null && siblingRepos.length === 0) return null
+      // A plain workspace only needs its nested chips; the primary chip returns
+      // when an explicit override has to offer the recovery panel.
+      const primaryHidden = nonRepo && repoOverride === null
       // Outside the Session directory the chip names the repository it shows.
       const label = view.hidden
         ? repoLabel(directory)
         : repoOverride !== null
           ? repoLabel(directory) + ' · ' + view.label
           : view.label
-      const currentBranch = view.hidden ? null : view.current
-      const previousBranch = view.hidden ? null : view.previous
       const metrics = (view.hidden ? [] : view.metrics).map((metric) => h(
         'span',
         { className: 'gbd-chip-metrics', title: metric.title, key: metric.kind, 'data-kind': metric.kind },
@@ -1451,13 +1577,28 @@ window.__ModuleLoader__.load({
         : 12
       const scanTruncated = scan !== null && scan.truncated === true
 
-      const chip = h(
+      // The popover reads its own target: a sibling repository chip opens the
+      // switcher for that repository without moving the primary chip.
+      const panelView = panelRepo !== null
+        ? describeSnapshot(panelSource, { loading: panelLoading, failure: panelFailure, t })
+        : view
+      const currentBranch = panelView.hidden ? null : panelView.current
+      const previousBranch = panelView.hidden ? null : panelView.previous
+      const panelRepoState = panelSource !== null && panelSource.repo === true ? panelSource : null
+      const panelError = panelRepo !== null ? panelFailure : failure
+      const panelEffectiveFailure = panelRepo !== null ? panelFailure : effectiveFailure
+      const refreshPanel = () => {
+        if (panelRepo !== null) void loadPanel()
+        else void load()
+      }
+
+      const chip = primaryHidden ? null : h(
         'button',
         {
           type: 'button',
           key: 'primary',
           className: 'gbd-chip',
-          'data-open': open ? 'true' : undefined,
+          'data-open': open && panelRepo === null ? 'true' : undefined,
           'data-state': view.hidden ? 'idle' : view.state,
           title: view.hidden
             ? directory
@@ -1468,10 +1609,15 @@ window.__ModuleLoader__.load({
                 + (view.operation !== null ? '\n' + t('operationNote') : '')
               : label,
           'aria-haspopup': 'dialog',
-          'aria-expanded': open ? 'true' : 'false',
+          'aria-expanded': open && panelRepo === null ? 'true' : 'false',
           'aria-label': t('branches') + ': ' + label,
           onClick: () => {
             if (failure !== null) void load()
+            if (open && panelRepo !== null) {
+              setPanelRepo(null)
+              void load()
+              return
+            }
             setOpen((value) => !value)
           },
           ref: anchorRef,
@@ -1482,7 +1628,7 @@ window.__ModuleLoader__.load({
         h('span', { className: 'gbd-chip-caret', key: 'caret' }, '▾'),
       )
 
-      const siblingChips = siblingRepos.map((entry) => {
+      const siblingChips = siblingRepos.map((entry, index) => {
         const summaryView = describeSummary(entry, { t })
         const entryName = typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : repoLabel(entry.root)
         const siblingMetrics = summaryView.metrics.map((metric) => h(
@@ -1498,17 +1644,19 @@ window.__ModuleLoader__.load({
             className: 'gbd-chip gbd-chip-sibling',
             'data-repo': 'true',
             'data-state': summaryView.state,
+            'data-open': open && panelRepo === entry.root ? 'true' : undefined,
             title: entry.root
               + (typeof entry.upstream === 'string' && entry.upstream.length > 0 ? '\n↑' + entry.ahead + ' ↓' + entry.behind + ' · ' + entry.upstream : '')
               + (Number(entry.untracked) > 0 ? '\n' + t('untrackedTitle') + ': ' + entry.untracked : '')
               + (summaryView.operation !== null ? '\n' + t('operationNote') : ''),
             'aria-haspopup': 'dialog',
-            'aria-expanded': 'false',
+            'aria-expanded': open && panelRepo === entry.root ? 'true' : 'false',
             'aria-label': t('branches') + ': ' + entryName + ' · ' + summaryView.label,
             onClick: () => {
-              setRepoOverride(entry.root)
+              setPanelRepo(entry.root)
               setOpen(true)
             },
+            ref: primaryHidden && index === 0 ? anchorRef : undefined,
           },
           h('span', { className: 'gbd-chip-icon', key: 'icon' }, h(BranchIcon)),
           h('span', { className: 'gbd-chip-label', key: 'label' }, entryName + ' · ' + summaryView.label),
@@ -1529,20 +1677,20 @@ window.__ModuleLoader__.load({
         : null
 
       let panel = null
-      if (open && repo !== null && pos !== null) {
+      if (open && panelRepoState !== null && pos !== null) {
         const now = Math.floor(Date.now() / 1000)
-        const branches = Array.isArray(repo.branches) ? repo.branches : []
+        const branches = Array.isArray(panelRepoState.branches) ? panelRepoState.branches : []
         const visible = filterBranches(branches, query)
-        const remoteGroups = Array.isArray(repo.remotes) ? repo.remotes : []
+        const remoteGroups = Array.isArray(panelRepoState.remotes) ? panelRepoState.remotes : []
         const visibleRemotes = visibleRemoteGroups(remoteGroups, query)
         const flatRemotes = remoteEntries(remoteGroups)
         const remoteCount = flatRemotes.length
-        const protectedPatterns = repo.limits !== null && typeof repo.limits === 'object'
-          ? repo.limits.protectedBranches
+        const protectedPatterns = panelRepoState.limits !== null && typeof panelRepoState.limits === 'object'
+          ? panelRepoState.limits.protectedBranches
           : undefined
 
         const selectable = selectableRows(visible, visibleRemotes)
-        const busyAny = switching !== null || creating || fetching || renamingBusy || deletingBusy
+        const busyAny = switching !== null || creating || fetching || pushing || renamingBusy || deletingBusy
         const rows = visible.map((entry, index) => {
           const isCurrent = currentBranch !== null && entry.name === currentBranch
           const busy = switching === entry.name
@@ -1728,10 +1876,12 @@ window.__ModuleLoader__.load({
           listChildren.push(h('div', { className: 'gbd-empty', key: 'empty' }, query.trim().length > 0 ? t('noMatch') : t('noBranches')))
         }
 
-        const banner = failure !== null
-          ? h('div', { className: 'gbd-error', key: 'error' }, t('switchFailed') + ': ' + errorText(failure, zh))
+        const banner = panelError !== null
+          ? h('div', { className: 'gbd-error', key: 'error' }, t('switchFailed') + ': ' + errorText(panelError, zh))
           : fetchFailure !== null
             ? h('div', { className: 'gbd-error', key: 'fetch-error' }, errorText(fetchFailure, zh))
+          : pushFailure !== null
+            ? h('div', { className: 'gbd-error', key: 'push-error' }, errorText(pushFailure, zh))
           : createFailure !== null
             ? h('div', { className: 'gbd-error', key: 'create-error' }, errorText(createFailure, zh))
             : actionFailure !== null
@@ -1815,10 +1965,30 @@ window.__ModuleLoader__.load({
               },
               '＋ ' + t('newBranch'),
             ),
+            canOfferForcePush(pushFailure, currentBranch, protectedPatterns)
+              ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: forcePushArmed ? 'gbd-danger' : 'gbd-link',
+                  title: t('forcePushBody'),
+                  disabled: pushing || switching !== null || creating,
+                  onClick: () => {
+                    if (!forcePushArmed) {
+                      setForcePushArmed(true)
+                      return
+                    }
+                    void pushRemote(true)
+                  },
+                },
+                forcePushArmed ? t('forcePush') : t('forcePushOffer'),
+              )
+              : null,
             h(
               'span',
               { className: 'gbd-foot-note' },
               (fetchDone ? t('fetched') + ' · ' : '')
+                + (pushDone ? t('pushed') + ' · ' : '')
                 + branches.length + ' ' + t('localBranches')
                 + (remoteCount > 0 ? ' · ' + remoteCount + ' ' + t('remoteBranches') : ''),
             ),
@@ -1849,19 +2019,19 @@ window.__ModuleLoader__.load({
                 {
                   type: 'button',
                   className: 'gbd-panel-repo gbd-repo-btn',
-                  title: repo.root + '\n' + t('switchRepo'),
+                  title: panelRepoState.root + '\n' + t('switchRepo'),
                   'aria-expanded': repoOpen ? 'true' : 'false',
                   key: 'repo',
                   onClick: () => setRepoOpen((value) => !value),
                 },
-                h('span', { key: 'name' }, repoLabel(repo.root)),
+                h('span', { key: 'name' }, repoLabel(panelRepoState.root)),
                 h('span', { className: 'gbd-repo-caret', key: 'caret' }, '⇄'),
               ),
             ),
             h(
               'div',
               { className: 'gbd-head-actions' },
-              repo.hasRemote === true
+              panelRepoState.hasRemote === true
                 ? h(
                   'button',
                   {
@@ -1873,6 +2043,20 @@ window.__ModuleLoader__.load({
                     onClick: () => void fetchRemote(),
                   },
                   fetching ? '…' : '⇣',
+                )
+                : null,
+              panelRepoState.hasRemote === true
+                ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'gbd-icon-btn',
+                    title: t('push'),
+                    'aria-label': t('push'),
+                    disabled: pushing || fetching || switching !== null || creating,
+                    onClick: () => void pushRemote(false),
+                  },
+                  pushing ? '…' : '⇡',
                 )
                 : null,
               h(
@@ -1900,9 +2084,9 @@ window.__ModuleLoader__.load({
             ),
           ),
           repoOpen ? h('div', { className: 'gbd-repo-menu', key: 'repo-menu' }, repoMenuContent()) : null,
-          repo.detached ? h('div', { className: 'gbd-note', key: 'note' }, t('detachedNote')) : null,
-          view.operation !== null
-            ? h('div', { className: 'gbd-note gbd-note-op', key: 'op' }, operationLabel(view.operation, t) + ' · ' + t('operationNote'))
+          panelRepoState.detached ? h('div', { className: 'gbd-note', key: 'note' }, t('detachedNote')) : null,
+          panelView.operation !== null
+            ? h('div', { className: 'gbd-note gbd-note-op', key: 'op' }, operationLabel(panelView.operation, t) + ' · ' + t('operationNote'))
             : null,
           h('input', {
             className: 'gbd-input',
@@ -1967,9 +2151,9 @@ window.__ModuleLoader__.load({
             listChildren,
           ),
           h('div', { className: 'gbd-foot-note', key: 'hint' }, t('keyboardHint')),
-          repo.truncated === true ? h('div', { className: 'gbd-foot-note', key: 'truncated' }, truncationText(t('truncated'), repo, 'branches')) : null,
-          repo.remotesTruncated === true
-            ? h('div', { className: 'gbd-foot-note', key: 'remotes-truncated' }, truncationText(t('remotesTruncated'), repo, 'remotes'))
+          panelRepoState.truncated === true ? h('div', { className: 'gbd-foot-note', key: 'truncated' }, truncationText(t('truncated'), panelRepoState, 'branches')) : null,
+          panelRepoState.remotesTruncated === true
+            ? h('div', { className: 'gbd-foot-note', key: 'remotes-truncated' }, truncationText(t('remotesTruncated'), panelRepoState, 'remotes'))
             : null,
           footer,
         )
@@ -1977,7 +2161,7 @@ window.__ModuleLoader__.load({
 
       // Recovery panel: an override path that is not a git repository (or is
       // outside the workspace registry) must still offer a way back.
-      if (panel === null && open && pos !== null && repo === null && directory !== '' && effectiveFailure !== null) {
+      if (panel === null && open && pos !== null && panelRepoState === null && panelPath !== '' && panelEffectiveFailure !== null) {
         panel = h(
           'div',
           {
@@ -1997,14 +2181,14 @@ window.__ModuleLoader__.load({
               'div',
               { className: 'gbd-panel-title' },
               h('span', { key: 'title' }, t('switchRepo')),
-              h('span', { className: 'gbd-panel-repo', title: directory, key: 'repo' }, repoLabel(directory)),
+              h('span', { className: 'gbd-panel-repo', title: panelPath, key: 'repo' }, repoLabel(panelPath)),
             ),
             h(
               'div',
               { className: 'gbd-head-actions' },
               h(
                 'button',
-                { type: 'button', className: 'gbd-icon-btn', title: t('refresh'), 'aria-label': t('refresh'), onClick: () => void load() },
+                { type: 'button', className: 'gbd-icon-btn', title: t('refresh'), 'aria-label': t('refresh'), onClick: refreshPanel },
                 '↻',
               ),
               h(
@@ -2014,8 +2198,8 @@ window.__ModuleLoader__.load({
               ),
             ),
           ),
-          effectiveFailure !== null
-            ? h('div', { className: 'gbd-error', key: 'error' }, errorText(effectiveFailure, zh))
+          panelEffectiveFailure !== null
+            ? h('div', { className: 'gbd-error', key: 'error' }, errorText(panelEffectiveFailure, zh))
             : null,
           h('div', { className: 'gbd-repo-menu', key: 'repo-menu' }, repoMenuContent()),
         )
@@ -2130,6 +2314,7 @@ window.__ModuleLoader__.load({
         readConfigField,
         matchBranchPattern,
         isProtectedBranch,
+        canOfferForcePush,
         parseRecentRepos,
         addRecentRepo,
         removeRecentRepo,

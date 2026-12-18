@@ -1,6 +1,6 @@
 {
   "name": "dsh-git-branch-dock",
-  "version": "0.7.0",
+  "version": "0.7.2",
   "description": "Composer-dock git branch chip: shows the current branch above the input box, switches local/remote branches, fetches, and renames/deletes safely.",
   "repository": {
     "type": "git",

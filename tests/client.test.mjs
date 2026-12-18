@@ -47,7 +47,7 @@ const {
   selectDirectory, describeSnapshot, describeSummary, scanChips, relativeTime, filterBranches, repoLabel, operationLabel,
   remoteEntries, visibleRemoteGroups, localNameForRemote,
   selectableRows, moveActiveIndex, truncationText, readConfigField,
-  matchBranchPattern, isProtectedBranch, parseRecentRepos, addRecentRepo, removeRecentRepo, MAX_RECENTS,
+  matchBranchPattern, isProtectedBranch, canOfferForcePush, parseRecentRepos, addRecentRepo, removeRecentRepo, MAX_RECENTS,
   errorText, DICT, NS, ROUTE, DOCK, installStyles, CSS,
 } = plugin.__test
 
@@ -508,6 +508,14 @@ test('client: protection patterns mirror the host glob rules', () => {
   assert.equal(isProtectedBranch('release/2', ['main', 'release/*']), true)
   assert.equal(isProtectedBranch('feat', ['main']), false)
   assert.equal(isProtectedBranch('feat', undefined), false)
+})
+
+test('client: force push is only offered after a rejection on an unprotected branch', () => {
+  assert.equal(canOfferForcePush({ code: 'push-rejected' }, 'feat', ['main']), true)
+  assert.equal(canOfferForcePush({ code: 'push-rejected' }, 'main', ['main']), false)
+  assert.equal(canOfferForcePush({ code: 'push-rejected' }, null, ['main']), false)
+  assert.equal(canOfferForcePush({ code: 'push-auth' }, 'feat', ['main']), false)
+  assert.equal(canOfferForcePush(null, 'feat', ['main']), false)
 })
 
 test('client: recent repositories round-trip, dedupe and cap', () => {

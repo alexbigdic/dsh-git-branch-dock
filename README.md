@@ -16,9 +16,13 @@ lists local branches so you can switch without leaving the chat.
   confirmation (`git branch -d`; only an unmerged branch gets a second, red
   `强制删除` step that runs `git branch -D`, never for the checked-out branch or a
   configured protected name).
+  Push the current branch with `⇡` (`git push` to its upstream); a rejected
+  non-fast-forward push offers a second, confirmed `强制推送` step
+  (`git push --force-with-lease`) that is never offered for a protected branch.
   An unfinished operation is announced up front; refusals are classified (dirty
-  overwrite, branch in a worktree, mid-merge, invalid name, fetch auth / network,
-  unmerged or in-use branch, …) and shown as one readable sentence.
+  overwrite, branch in a worktree, mid-merge, invalid name, fetch / push auth or
+  network, rejected push, unmerged or in-use branch, …) and shown as one
+  readable sentence.
 - **Multiple repositories** — the repository name in the popover header opens a
   switcher: type any absolute path (it must be a registered workspace) or pick
   one of the recently opened repositories, which are remembered in the browser
@@ -30,9 +34,10 @@ lists local branches so you can switch without leaving the chat.
   is never descended into), and every git repository found gets its own chip
   next to the Session repository: branch or detached `HEAD · sha`, ahead/behind,
   tracked/untracked counts and an unfinished-operation badge. Clicking a sibling
-  chip focuses that repository (the primary chip then shows it) and opens its
-  switcher. The depth and the number of repositories are capped by `scanDepth`
-  and `scanRepos`.
+  chip opens that repository's own switcher directly (the primary chip keeps
+  showing the Session repository, so the row does not shift under the cursor).
+  The depth and the number of repositories are capped by `scanDepth` and
+  `scanRepos`.
 - **Keyboard & narrow screens** — the filter input is a combobox: `↑`/`↓` move
   the highlighted row (wrapping around local then remote rows), `Home`/`End`
   jump to the ends, `Enter` picks the highlighted row or the first row, and
@@ -59,6 +64,7 @@ fence.
 | `/git-branch/scan` | `{ path }` | `{ repos: [{ root, name, branch, detached, sha, upstream, ahead, behind, modified, untracked, operation }], truncated }` |
 | `/git-branch/switch` | `{ path, branch, create?, startPoint? }` | the fresh snapshot, or a classified error |
 | `/git-branch/fetch` | `{ path }` | the fresh snapshot after `git fetch --prune`, or a classified error |
+| `/git-branch/push` | `{ path, force? }` | the fresh snapshot after `git push` (or `--force-with-lease`), or a classified error |
 | `/git-branch/rename` | `{ path, branch, newName }` | the fresh snapshot after `git branch -m`, or a classified error |
 | `/git-branch/delete` | `{ path, branch, force? }` | the fresh snapshot after `git branch -d` (or `-D` with `force: true`), or a classified error |
 
@@ -98,6 +104,13 @@ successful no-op), timeout → `fetch-timeout`, auth → `fetch-auth`, network �
 Fetching is always explicit — nothing is fetched automatically when the popover
 opens or the chip refreshes.
 
+`/push` resolves the current branch's upstream first: no upstream → `409
+no-upstream` before git runs. `git push` then runs under the same per-repository
+lock with a 60 s timeout; `force: true` uses `--force-with-lease` and is refused
+with `409 push-protected` when the branch matches `protectedBranches`. Rejection
+→ `push-rejected`, auth → `push-auth`, network → `push-network`, timeout →
+`push-timeout`, otherwise `push-failed`. Pushing is always explicit.
+
 ## Config
 
 The host plugin exports a Schemastery `Config`; client-only layout fields are
@@ -120,16 +133,16 @@ badge protected rows.
 ## Limits
 
 - Branch operations are limited to `switch`, creating from a start point, an
-  explicit `fetch --prune`, rename (`git branch -m`), safe delete
+  explicit `fetch --prune`, explicit `push`, rename (`git branch -m`), safe delete
   (`git branch -d`) and a second-step force delete (`git branch -D`) that skips
-  the checked-out branch and `protectedBranches`; never push, reset or stash.
+  the checked-out branch and `protectedBranches`; never reset or stash.
 - Local and remote-tracking branch lists are capped at `maxBranches` /
   `maxRemotes` entries (default 500), newest commit first.
 - Nested repository scans are capped at `scanDepth` levels (default 2) and
   `scanRepos` repositories (default 12); the scan only reads directories and
   runs one `git status` per repository found.
 - Git runs with `LC_ALL=C` so failure classification is locale-independent, with a
-  15 s timeout per invocation (60 s for fetch) and one in-flight write per
+  15 s timeout per invocation (60 s for fetch / push) and one in-flight write per
   repository. The child environment drops `GIT_DIR`, `GIT_WORK_TREE`,
   `GIT_INDEX_FILE` and friends so a launcher that exported them cannot redirect
   `git -C` at another checkout.
