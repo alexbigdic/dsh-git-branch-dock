@@ -5,7 +5,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, appendFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -14,6 +14,7 @@ import {
   Config,
   classifyMutateFailure,
   classifyFetchFailure,
+  classifyPullFailure,
   classifyPushFailure,
   classifySwitchFailure,
   createRequestHandler,
@@ -948,4 +949,127 @@ test('host: force delete is a second explicit step and protected names stay', as
   assert.equal(currentForce.status, 409)
   assert.equal(currentForce.json.error.code, 'branch-current')
   assert.equal((await call(handler, { url: '/git-branch/state', body: { path: root } })).json.value.branches.some((entry) => entry.name === 'prod'), true)
+})
+
+/** A second clone of the pair's remote, used to move the remote forward. */
+function cloneRemote(base, remote, name) {
+  const other = join(base, name)
+  execFileSync('git', ['clone', '-q', remote, other], { stdio: 'ignore' })
+  git(other, 'config', 'user.email', 'dock@example.test')
+  git(other, 'config', 'user.name', 'Dock Test')
+  return other
+}
+
+test('host: pull fast-forwards a behind branch and reports the fresh snapshot', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'gbd-pull-'))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const { root, main, remote } = makeRemotePair(base)
+  git(root, 'branch', '--set-upstream-to=origin/' + main, main)
+  const other = cloneRemote(base, remote, 'other')
+  writeFileSync(join(other, 'b.txt'), 'two\n')
+  git(other, 'add', '-A')
+  git(other, 'commit', '-q', '-m', 'remote work')
+  git(other, 'push', '-q', 'origin', main)
+
+  const { ctx } = makeContext([root])
+  const handler = createRequestHandler(ctx)
+  const pulled = await call(handler, { url: '/git-branch/pull', body: { path: root } })
+  assert.equal(pulled.status, 200)
+  assert.equal(pulled.json.ok, true)
+  assert.equal(pulled.json.value.ahead, 0)
+  assert.equal(pulled.json.value.behind, 0)
+  assert.equal(existsSync(join(root, 'b.txt')), true)
+})
+
+test('host: pull refuses divergence, then integrates with an explicit merge or rebase', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'gbd-pull-diverge-'))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const { root, main, remote } = makeRemotePair(base)
+  git(root, 'branch', '--set-upstream-to=origin/' + main, main)
+  const other = cloneRemote(base, remote, 'other')
+  writeFileSync(join(other, 'remote.txt'), 'r\n')
+  git(other, 'add', '-A')
+  git(other, 'commit', '-q', '-m', 'remote work')
+  git(other, 'push', '-q', 'origin', main)
+  writeFileSync(join(root, 'local.txt'), 'l\n')
+  git(root, 'add', '-A')
+  git(root, 'commit', '-q', '-m', 'local work')
+
+  const { ctx } = makeContext([root])
+  const handler = createRequestHandler(ctx)
+  const refused = await call(handler, { url: '/git-branch/pull', body: { path: root } })
+  assert.equal(refused.status, 409)
+  assert.equal(refused.json.error.code, 'not-fast-forward')
+  assert.equal(existsSync(join(root, 'remote.txt')), false, 'a fast-forward refusal changes nothing')
+
+  const merged = await call(handler, { url: '/git-branch/pull', body: { path: root, strategy: 'merge' } })
+  assert.equal(merged.status, 200)
+  assert.equal(existsSync(join(root, 'remote.txt')), true)
+  assert.equal(Number(git(root, 'rev-list', '--merges', '--count', 'HEAD')) >= 1, true)
+
+  // Rebasing a second divergence keeps history linear.
+  writeFileSync(join(other, 'remote2.txt'), 'r2\n')
+  git(other, 'add', '-A')
+  git(other, 'commit', '-q', '-m', 'remote work 2')
+  git(other, 'push', '-q', 'origin', main)
+  writeFileSync(join(root, 'local2.txt'), 'l2\n')
+  git(root, 'add', '-A')
+  git(root, 'commit', '-q', '-m', 'local work 2')
+  const rebased = await call(handler, { url: '/git-branch/pull', body: { path: root, strategy: 'rebase' } })
+  assert.equal(rebased.status, 200)
+  assert.equal(git(root, 'rev-list', '--merges', '--count', 'origin/' + main + '..HEAD'), '0', 'rebase keeps history linear')
+  assert.equal(existsSync(join(root, 'remote2.txt')), true)
+  const top = git(root, 'log', '-1', '--format=%s')
+  assert.equal(top, 'local work 2', 'rebase replays local commits on top')
+})
+
+test('host: pull reports no upstream, dirty trees, conflicts and pending operations', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'gbd-pull-refuse-'))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const { root, main, remote } = makeRemotePair(base)
+  const { ctx } = makeContext([root])
+  const handler = createRequestHandler(ctx)
+
+  const noUpstream = await call(handler, { url: '/git-branch/pull', body: { path: root } })
+  assert.equal(noUpstream.status, 409)
+  assert.equal(noUpstream.json.error.code, 'no-upstream')
+
+  git(root, 'branch', '--set-upstream-to=origin/' + main, main)
+  const other = cloneRemote(base, remote, 'other')
+  writeFileSync(join(other, 'a.txt'), 'remote\n')
+  git(other, 'commit', '-qam', 'remote change')
+  git(other, 'push', '-q', 'origin', main)
+  writeFileSync(join(root, 'a.txt'), 'local uncommitted\n')
+  const dirty = await call(handler, { url: '/git-branch/pull', body: { path: root } })
+  assert.equal(dirty.status, 409)
+  assert.equal(dirty.json.error.code, 'dirty-overwrite')
+  git(root, 'checkout', '--', 'a.txt')
+
+  writeFileSync(join(root, 'a.txt'), 'local committed\n')
+  git(root, 'commit', '-qam', 'local change')
+  const conflicted = await call(handler, { url: '/git-branch/pull', body: { path: root, strategy: 'merge' } })
+  assert.equal(conflicted.status, 409)
+  assert.equal(conflicted.json.error.code, 'pull-conflict')
+  const midMerge = await call(handler, { url: '/git-branch/state', body: { path: root } })
+  assert.equal(midMerge.json.value.operation, 'merge')
+  const blocked = await call(handler, { url: '/git-branch/pull', body: { path: root } })
+  assert.equal(blocked.status, 409)
+  assert.equal(blocked.json.error.code, 'operation-in-progress')
+  git(root, 'merge', '--abort')
+
+  const badStrategy = await call(handler, { url: '/git-branch/pull', body: { path: root, strategy: 'octopus' } })
+  assert.equal(badStrategy.status, 400)
+  assert.equal(badStrategy.json.error.code, 'bad-request')
+})
+
+test('host: pull failure classifier covers divergence, conflict, dirty, auth and timeout', () => {
+  assert.equal(classifyPullFailure('fatal: Not possible to fast-forward, aborting.', 1).code, 'not-fast-forward')
+  assert.equal(classifyPullFailure('CONFLICT (content): Merge conflict in a.txt\nAutomatic merge failed; fix conflicts and then commit the result.', 1).code, 'pull-conflict')
+  assert.equal(classifyPullFailure('error: Your local changes to the following files would be overwritten by merge:', 1).code, 'dirty-overwrite')
+  assert.equal(classifyPullFailure('fatal: refusing to merge unrelated histories', 1).code, 'unrelated-histories')
+  assert.equal(classifyPullFailure("fatal: couldn't find remote ref main", 128).code, 'no-upstream')
+  assert.equal(classifyPullFailure('fatal: Authentication failed for https://x', 128).code, 'pull-auth')
+  assert.equal(classifyPullFailure('fatal: unable to access https://x: Could not resolve host: x', 128).code, 'pull-network')
+  assert.equal(classifyPullFailure('', 124, true).code, 'pull-timeout')
+  assert.equal(classifyPullFailure('something odd', 1).code, 'pull-failed')
 })

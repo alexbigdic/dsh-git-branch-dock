@@ -47,7 +47,7 @@ const {
   selectDirectory, describeSnapshot, describeSummary, scanChips, relativeTime, filterBranches, repoLabel, operationLabel,
   remoteEntries, visibleRemoteGroups, localNameForRemote,
   selectableRows, moveActiveIndex, truncationText, readConfigField,
-  matchBranchPattern, isProtectedBranch, canOfferForcePush, parseRecentRepos, addRecentRepo, removeRecentRepo, MAX_RECENTS,
+  matchBranchPattern, isProtectedBranch, canOfferForcePush, pullOptions, parseRecentRepos, addRecentRepo, removeRecentRepo, MAX_RECENTS,
   errorText, DICT, NS, ROUTE, DOCK, installStyles, CSS,
 } = plugin.__test
 
@@ -213,17 +213,25 @@ test('client: remote groups flatten, filter and derive the local branch name', (
   assert.equal(localNameForRemote('origin', { name: 'weird' }), 'weird')
 })
 
-test('client: fetch and start-point failures have localized copy in both locales', () => {
-  for (const code of ['fetch-timeout', 'no-remote', 'fetch-auth', 'fetch-network', 'fetch-remote', 'fetch-failed', 'unknown-start-point', 'invalid-start-point', 'not-found', 'bad-request']) {
+test('client: fetch, pull and start-point failures have localized copy in both locales', () => {
+  for (const code of ['fetch-timeout', 'no-remote', 'fetch-auth', 'fetch-network', 'fetch-remote', 'fetch-failed', 'pull-timeout', 'pull-conflict', 'not-fast-forward', 'unrelated-histories', 'pull-auth', 'pull-network', 'pull-remote', 'pull-failed', 'unknown-start-point', 'invalid-start-point', 'not-found', 'bad-request']) {
     assert.equal(typeof DICT.zh.error[code], 'string', code)
     assert.equal(typeof DICT.en.error[code], 'string', code)
     assert.match(errorText({ code }, true), /[\u4e00-\u9fff]/, code + ' zh')
     assert.match(errorText({ code }, false), /[a-z]/i, code + ' en')
   }
-  for (const key of ['fetch', 'fetching', 'fetched', 'startPoint', 'startPointHead', 'localGroup', 'remoteGroup', 'remoteBranches', 'remotesTruncated']) {
+  for (const key of ['fetch', 'fetching', 'fetched', 'pull', 'pulling', 'pulled', 'pullMerge', 'pullMergeConfirm', 'pullRebase', 'pullRebaseConfirm', 'pullOfferNote', 'startPoint', 'startPointHead', 'localGroup', 'remoteGroup', 'remoteBranches', 'remotesTruncated']) {
     assert.equal(typeof DICT.zh[key], 'string', key)
     assert.equal(typeof DICT.en[key], 'string', key)
   }
+})
+
+test('client: merge and rebase are only offered after a fast-forward refusal', () => {
+  assert.deepEqual(pullOptions({ code: 'not-fast-forward' }), ['merge', 'rebase'])
+  assert.deepEqual(pullOptions({ code: 'pull-conflict' }), [])
+  assert.deepEqual(pullOptions({ code: 'pull-auth' }), [])
+  assert.deepEqual(pullOptions({ code: 'dirty-overwrite' }), [])
+  assert.deepEqual(pullOptions(null), [])
 })
 
 test('client: describeSnapshot covers ready, detached, loading and not-a-repo', () => {

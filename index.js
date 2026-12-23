@@ -18,6 +18,9 @@
  * - `/git-branch/push`   runs one explicit `git push` (or `--force-with-lease`
  *   after a confirmed second step) for the current branch's upstream, behind
  *   the same per-repository lock. Nothing pushes automatically.
+ * - `/git-branch/pull`   integrates the upstream with `git pull`: fast-forward
+ *   only by default, or an explicitly requested merge/rebase. Nothing pulls
+ *   automatically.
  * - `/git-branch/rename` renames one local branch (`git branch -m`);
  * - `/git-branch/delete` deletes one fully merged local branch (`git branch -d`).
  *
@@ -664,6 +667,89 @@ export function classifyPushFailure(stderr, exitCode, timedOut = false) {
 }
 
 /**
+ * Map one failed `git pull` into a stable code plus a short message. Conflicts
+ * are matched first because a conflicted merge/rebase also prints generic
+ * "merge failed" prose; the message says the tree was left mid-operation.
+ * @param {string} stderr - git's stderr.
+ * @param {number} exitCode - git's exit code (127 means git itself was missing).
+ * @param {boolean} [timedOut] - whether the invocation hit its deadline.
+ * @returns {{ code: string, message: string }} classified failure.
+ */
+export function classifyPullFailure(stderr, exitCode, timedOut = false) {
+  const text = stderr.trim()
+  if (timedOut) {
+    return { code: 'pull-timeout', message: 'git pull did not finish before the timeout.' }
+  }
+  if (exitCode === 127) {
+    return { code: 'git-unavailable', message: 'git executable is not available on PATH.' }
+  }
+  if (/CONFLICT|Automatic merge failed|could not apply|Resolve all conflicts manually/i.test(text)) {
+    return {
+      code: 'pull-conflict',
+      message: 'The pull stopped on conflicts and left the tree in the merge/rebase state. Resolve them or abort in a terminal.',
+    }
+  }
+  if (/Not possible to fast-forward|diverging branches/i.test(text)) {
+    return {
+      code: 'not-fast-forward',
+      message: 'Local and remote committed independently. Integrate them with a merge or a rebase.',
+    }
+  }
+  if (/Need to specify how to reconcile/i.test(text)) {
+    return {
+      code: 'not-fast-forward',
+      message: 'Local and remote committed independently. Integrate them with a merge or a rebase.',
+    }
+  }
+  if (/refusing to merge unrelated histories/i.test(text)) {
+    return {
+      code: 'unrelated-histories',
+      message: 'The branches have unrelated histories; merge them explicitly in a terminal.',
+    }
+  }
+  if (/not possible because you have unmerged files|You have not concluded your merge|You are in the middle of|cannot pull with rebase: You are in the middle/i.test(text)) {
+    return {
+      code: 'operation-in-progress',
+      message: 'An earlier merge, rebase or cherry-pick is unfinished. Finish or abort it first.',
+    }
+  }
+  if (/would be overwritten|Please commit your changes or stash them|cannot pull with rebase|You have unstaged changes|Your index contains uncommitted changes/i.test(text)) {
+    return {
+      code: 'dirty-overwrite',
+      message: 'Uncommitted changes block the pull. Commit or stash them first.',
+    }
+  }
+  if (/has no upstream branch|no tracking information|There is no tracking information|couldn't find remote ref/i.test(text)) {
+    return {
+      code: 'no-upstream',
+      message: 'The current branch has no upstream to pull from.',
+    }
+  }
+  if (/Authentication failed|could not read Username|could not read Password|terminal prompts disabled|Permission denied|publickey|Host key verification failed|access denied/i.test(text)) {
+    return {
+      code: 'pull-auth',
+      message: 'The remote refused authentication. Check credentials, SSH keys or access rights.',
+    }
+  }
+  if (/Could not resolve host|unable to access|Failed to connect|Connection timed out|Network is unreachable|Could not connect|Temporary failure in name resolution|Operation timed out/i.test(text)) {
+    return { code: 'pull-network', message: 'Could not reach the remote. Check the network or the remote URL.' }
+  }
+  if (/does not appear to be a git repository|Could not read from remote repository|The requested URL returned error/i.test(text)) {
+    return {
+      code: 'pull-remote',
+      message: 'Could not read the remote repository: check its URL, credentials and access rights.',
+    }
+  }
+  const tail = text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .slice(-3)
+    .join(' ')
+  return { code: 'pull-failed', message: tail.slice(0, 400) || 'git pull failed.' }
+}
+
+/**
  * Map one failed `git branch -m|-d` into a stable code plus a short message.
  * @param {'rename' | 'delete'} operation - the attempted mutation.
  * @param {string} stderr - git's stderr.
@@ -1138,6 +1224,54 @@ export function createRequestHandler(ctx, limits = {}) {
         )
         if (result.code !== 0) {
           const failure = classifyPushFailure(result.err, result.code, result.timedOut === true)
+          sendError(response, 409, failure.code, failure.message)
+          return
+        }
+        sendJson(response, 200, { ok: true, value: await repoRead(root), note: null })
+        return
+      }
+
+      if (route === '/pull') {
+        const strategy = body.strategy === undefined ? 'ff-only' : body.strategy
+        if (strategy !== 'ff-only' && strategy !== 'merge' && strategy !== 'rebase') {
+          sendError(response, 400, 'bad-request', 'strategy must be ff-only, merge or rebase')
+          return
+        }
+        const top = await runGit(cwd, ['rev-parse', '--show-toplevel'])
+        if (top.code !== 0 || top.out.trim().length === 0) {
+          sendError(response, 400, 'not-a-repo', 'that directory is not a git repository')
+          return
+        }
+        const root = top.out.trim()
+        const op = readOperation(root)
+        if (op !== null) {
+          sendError(response, 409, 'operation-in-progress', 'an unfinished ' + op + ' blocks the pull')
+          return
+        }
+        const upstream = await runGit(root, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'])
+        if (upstream.code !== 0 || upstream.out.trim().length === 0) {
+          sendError(
+            response,
+            409,
+            'no-upstream',
+            'the current branch has no upstream; set one with push -u from a terminal first',
+          )
+          return
+        }
+        // `--no-edit` keeps a merge commit message from opening an editor that
+        // would hang this non-interactive child.
+        const args = strategy === 'merge'
+          ? ['pull', '--no-rebase', '--no-edit']
+          : strategy === 'rebase'
+            ? ['pull', '--rebase']
+            : ['pull', '--ff-only']
+        const result = await withRepoLock(root, () =>
+          runGit(root, args, { timeoutMs: FETCH_TIMEOUT_MS }),
+        )
+        if (result.code !== 0) {
+          // git prints merge/rebase conflict prose mostly on stdout, so the
+          // classifier reads both streams.
+          const failure = classifyPullFailure(result.err + '\n' + result.out, result.code, result.timedOut === true)
           sendError(response, 409, failure.code, failure.message)
           return
         }

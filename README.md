@@ -19,6 +19,9 @@ lists local branches so you can switch without leaving the chat.
   Push the current branch with `⇡` (`git push` to its upstream); a rejected
   non-fast-forward push offers a second, confirmed `强制推送` step
   (`git push --force-with-lease`) that is never offered for a protected branch.
+  Pull the upstream with `⇊` (`git pull --ff-only`); when local and remote
+  diverged, the popover offers an explicitly confirmed `merge` or `rebase`
+  instead.
   An unfinished operation is announced up front; refusals are classified (dirty
   overwrite, branch in a worktree, mid-merge, invalid name, fetch / push auth or
   network, rejected push, unmerged or in-use branch, …) and shown as one
@@ -65,6 +68,7 @@ fence.
 | `/git-branch/switch` | `{ path, branch, create?, startPoint? }` | the fresh snapshot, or a classified error |
 | `/git-branch/fetch` | `{ path }` | the fresh snapshot after `git fetch --prune`, or a classified error |
 | `/git-branch/push` | `{ path, force? }` | the fresh snapshot after `git push` (or `--force-with-lease`), or a classified error |
+| `/git-branch/pull` | `{ path, strategy? }` | the fresh snapshot after `git pull --ff-only` (or `merge` / `rebase`), or a classified error |
 | `/git-branch/rename` | `{ path, branch, newName }` | the fresh snapshot after `git branch -m`, or a classified error |
 | `/git-branch/delete` | `{ path, branch, force? }` | the fresh snapshot after `git branch -d` (or `-D` with `force: true`), or a classified error |
 
@@ -111,6 +115,15 @@ with `409 push-protected` when the branch matches `protectedBranches`. Rejection
 → `push-rejected`, auth → `push-auth`, network → `push-network`, timeout →
 `push-timeout`, otherwise `push-failed`. Pushing is always explicit.
 
+`/pull` also requires an upstream and refuses while a merge/rebase is unfinished
+(`409 operation-in-progress`). `strategy` defaults to `ff-only`
+(`git pull --ff-only`); `merge` runs `git pull --no-rebase --no-edit` and
+`rebase` runs `git pull --rebase`, both only after the popover's second
+confirmation. Divergence → `not-fast-forward` (nothing changed), conflicts →
+`pull-conflict` (the tree is left mid-operation; resolve or abort in a terminal),
+dirty tree → `dirty-overwrite`, auth / network → `pull-auth` / `pull-network`.
+Pulling is always explicit.
+
 ## Config
 
 The host plugin exports a Schemastery `Config`; client-only layout fields are
@@ -133,7 +146,7 @@ badge protected rows.
 ## Limits
 
 - Branch operations are limited to `switch`, creating from a start point, an
-  explicit `fetch --prune`, explicit `push`, rename (`git branch -m`), safe delete
+  explicit `fetch --prune`, explicit `push` / `pull`, rename (`git branch -m`), safe delete
   (`git branch -d`) and a second-step force delete (`git branch -D`) that skips
   the checked-out branch and `protectedBranches`; never reset or stash.
 - Local and remote-tracking branch lists are capped at `maxBranches` /
@@ -142,7 +155,7 @@ badge protected rows.
   `scanRepos` repositories (default 12); the scan only reads directories and
   runs one `git status` per repository found.
 - Git runs with `LC_ALL=C` so failure classification is locale-independent, with a
-  15 s timeout per invocation (60 s for fetch / push) and one in-flight write per
+  15 s timeout per invocation (60 s for fetch / push / pull) and one in-flight write per
   repository. The child environment drops `GIT_DIR`, `GIT_WORK_TREE`,
   `GIT_INDEX_FILE` and friends so a launcher that exported them cannot redirect
   `git -C` at another checkout.

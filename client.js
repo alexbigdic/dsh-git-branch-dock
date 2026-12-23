@@ -96,6 +96,14 @@ window.__ModuleLoader__.load({
         forcePushOffer: '强制推送',
         forcePush: '确认强制推送',
         forcePushBody: '会用 --force-with-lease 覆盖远端分支，先二次确认；受保护分支永不允许。',
+        pull: '拉取当前分支（pull）',
+        pulling: '拉取中…',
+        pulled: '已拉取',
+        pullMerge: '改用 merge',
+        pullMergeConfirm: '确认 merge',
+        pullRebase: '改用 rebase',
+        pullRebaseConfirm: '确认 rebase',
+        pullOfferNote: '本地与远端已分叉：merge 会生成合并提交，rebase 会重写本地提交。',
         rename: '重命名分支',
         renamePlaceholder: '新分支名',
         renameConfirm: '重命名',
@@ -147,6 +155,14 @@ window.__ModuleLoader__.load({
           'push-network': '无法连接远端，请检查网络或远端地址。',
           'push-protected': '远端拒绝更新：该分支受保护。',
           'push-failed': 'git push 失败，详见宿主信息。',
+          'pull-timeout': 'git pull 超时，请检查网络或远端后重试。',
+          'pull-conflict': '拉取遇到冲突，仓库停在 merge/rebase 状态，请在终端解决冲突或中止。',
+          'not-fast-forward': '本地与远端已分叉，可改用 merge 或 rebase。',
+          'unrelated-histories': '两个分支历史无关，请在终端显式合并。',
+          'pull-auth': '远端拒绝了认证，请检查凭据、SSH 密钥或权限。',
+          'pull-network': '无法连接远端，请检查网络或远端地址。',
+          'pull-remote': '无法读取远端仓库，请检查地址、凭据与权限。',
+          'pull-failed': 'git pull 失败，详见宿主信息。',
           'switch-failed': 'git 拒绝切换，详见下方信息。',
           unreachable: '无法连接宿主路由，请确认 DSH 仍在运行。',
           'bad-response': '宿主返回了无法识别的响应。',
@@ -198,6 +214,14 @@ window.__ModuleLoader__.load({
         forcePushOffer: 'Force push',
         forcePush: 'Confirm force push',
         forcePushBody: 'Overwrites the remote branch with --force-with-lease after a second confirmation; protected branches are never allowed.',
+        pull: 'Pull the current branch',
+        pulling: 'Pulling…',
+        pulled: 'Pulled',
+        pullMerge: 'Use merge',
+        pullMergeConfirm: 'Confirm merge',
+        pullRebase: 'Use rebase',
+        pullRebaseConfirm: 'Confirm rebase',
+        pullOfferNote: 'Local and remote diverged: merge creates a merge commit, rebase rewrites local commits.',
         rename: 'Rename branch',
         renamePlaceholder: 'New branch name',
         renameConfirm: 'Rename',
@@ -249,6 +273,14 @@ window.__ModuleLoader__.load({
           'push-network': 'Could not reach the remote; check the network or remote URL.',
           'push-protected': 'The remote refused the update: that branch is protected.',
           'push-failed': 'git push failed; see the host message below.',
+          'pull-timeout': 'git pull timed out; check the network or remote and retry.',
+          'pull-conflict': 'The pull hit conflicts and left the repository mid-merge/rebase. Resolve them or abort in a terminal.',
+          'not-fast-forward': 'Local and remote diverged; you can integrate with merge or rebase.',
+          'unrelated-histories': 'The branches have unrelated histories; merge them explicitly in a terminal.',
+          'pull-auth': 'The remote refused authentication; check credentials, SSH keys or permissions.',
+          'pull-network': 'Could not reach the remote; check the network or remote URL.',
+          'pull-remote': 'Could not read the remote repository; check its URL, credentials and permissions.',
+          'pull-failed': 'git pull failed; see the host message below.',
           'switch-failed': 'git refused to switch; see the message below.',
           unreachable: 'Cannot reach the host route; check that DSH is still running.',
           'bad-response': 'The host returned an unrecognized response.',
@@ -645,6 +677,19 @@ window.__ModuleLoader__.load({
       if (failure === null || typeof failure !== 'object' || failure.code !== 'push-rejected') return false
       if (branch === null) return false
       return !isProtectedBranch(branch, patterns)
+    }
+
+    /**
+     * Integration strategies to offer after a failed fast-forward-only pull.
+     * Both rewrite nothing until the user confirms, and a conflicted tree
+     * offers none: it must be resolved or aborted first.
+     * @param {{ code?: string } | null} failure - last pull failure.
+     * @returns {('merge' | 'rebase')[]} offered strategies, in display order.
+     */
+    function pullOptions(failure) {
+      if (failure === null || typeof failure !== 'object') return []
+      if (failure.code !== 'not-fast-forward') return []
+      return ['merge', 'rebase']
     }
 
     /** localStorage key holding the recently opened repositories. */
@@ -1073,6 +1118,10 @@ window.__ModuleLoader__.load({
       const [pushFailure, setPushFailure] = useState(null)
       const [pushDone, setPushDone] = useState(false)
       const [forcePushArmed, setForcePushArmed] = useState(false)
+      const [pulling, setPulling] = useState(false)
+      const [pullFailure, setPullFailure] = useState(null)
+      const [pullDone, setPullDone] = useState(false)
+      const [pullArmed, setPullArmed] = useState(null)
       const [startPoint, setStartPoint] = useState('')
       const [pos, setPos] = useState(null)
       const [activeIndex, setActiveIndex] = useState(-1)
@@ -1350,6 +1399,9 @@ window.__ModuleLoader__.load({
         setFetching(true)
         setFetchFailure(null)
         setFetchDone(false)
+        setPullFailure(null)
+        setPullDone(false)
+        setPullArmed(null)
         setPushFailure(null)
         setPushDone(false)
         setForcePushArmed(false)
@@ -1380,6 +1432,29 @@ window.__ModuleLoader__.load({
         setFailure(null)
         applyPanelSnapshot(result.value)
         setPushDone(true)
+        void loadScan()
+      }
+
+      const pullRemote = async (strategy) => {
+        if (pulling || pushing || fetching || switching !== null || creating) return
+        setPulling(true)
+        setPullFailure(null)
+        setPullDone(false)
+        setPullArmed(null)
+        const payload = { path: panelPath }
+        if (strategy !== undefined && strategy !== null) payload.strategy = strategy
+        const result = await post('pull', payload)
+        setPulling(false)
+        if (!result.ok) {
+          setPullFailure(result.error)
+          // A conflicted pull leaves the tree mid-merge: refresh so the
+          // operation badge and the disabled switch rows appear at once.
+          if (result.error !== null && result.error.code === 'pull-conflict') void loadPanel()
+          return
+        }
+        setFailure(null)
+        applyPanelSnapshot(result.value)
+        setPullDone(true)
         void loadScan()
       }
 
@@ -1690,7 +1765,7 @@ window.__ModuleLoader__.load({
           : undefined
 
         const selectable = selectableRows(visible, visibleRemotes)
-        const busyAny = switching !== null || creating || fetching || pushing || renamingBusy || deletingBusy
+        const busyAny = switching !== null || creating || fetching || pushing || pulling || renamingBusy || deletingBusy
         const rows = visible.map((entry, index) => {
           const isCurrent = currentBranch !== null && entry.name === currentBranch
           const busy = switching === entry.name
@@ -1882,6 +1957,8 @@ window.__ModuleLoader__.load({
             ? h('div', { className: 'gbd-error', key: 'fetch-error' }, errorText(fetchFailure, zh))
           : pushFailure !== null
             ? h('div', { className: 'gbd-error', key: 'push-error' }, errorText(pushFailure, zh))
+          : pullFailure !== null
+            ? h('div', { className: 'gbd-error', key: 'pull-error' }, errorText(pullFailure, zh))
           : createFailure !== null
             ? h('div', { className: 'gbd-error', key: 'create-error' }, errorText(createFailure, zh))
             : actionFailure !== null
@@ -1984,11 +2061,32 @@ window.__ModuleLoader__.load({
                 forcePushArmed ? t('forcePush') : t('forcePushOffer'),
               )
               : null,
+            pullOptions(pullFailure).map((strategy) => h(
+              'button',
+              {
+                type: 'button',
+                key: 'pull:' + strategy,
+                className: pullArmed === strategy ? 'gbd-danger' : 'gbd-link',
+                title: t('pullOfferNote'),
+                disabled: pulling || pushing || switching !== null || creating,
+                onClick: () => {
+                  if (pullArmed !== strategy) {
+                    setPullArmed(strategy)
+                    return
+                  }
+                  void pullRemote(strategy)
+                },
+              },
+              pullArmed === strategy
+                ? t(strategy === 'merge' ? 'pullMergeConfirm' : 'pullRebaseConfirm')
+                : t(strategy === 'merge' ? 'pullMerge' : 'pullRebase'),
+            )),
             h(
               'span',
               { className: 'gbd-foot-note' },
               (fetchDone ? t('fetched') + ' · ' : '')
                 + (pushDone ? t('pushed') + ' · ' : '')
+                + (pullDone ? t('pulled') + ' · ' : '')
                 + branches.length + ' ' + t('localBranches')
                 + (remoteCount > 0 ? ' · ' + remoteCount + ' ' + t('remoteBranches') : ''),
             ),
@@ -2057,6 +2155,20 @@ window.__ModuleLoader__.load({
                     onClick: () => void pushRemote(false),
                   },
                   pushing ? '…' : '⇡',
+                )
+                : null,
+              panelRepoState.hasRemote === true
+                ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'gbd-icon-btn',
+                    title: t('pull'),
+                    'aria-label': t('pull'),
+                    disabled: pulling || pushing || fetching || switching !== null || creating,
+                    onClick: () => void pullRemote(),
+                  },
+                  pulling ? '…' : '⇊',
                 )
                 : null,
               h(
@@ -2315,6 +2427,7 @@ window.__ModuleLoader__.load({
         matchBranchPattern,
         isProtectedBranch,
         canOfferForcePush,
+        pullOptions,
         parseRecentRepos,
         addRecentRepo,
         removeRecentRepo,
